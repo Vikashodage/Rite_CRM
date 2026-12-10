@@ -5,3 +5,4 @@ data/
 *.db-wal
 .env
 demo/rite-crm-preview.html
+shots/
