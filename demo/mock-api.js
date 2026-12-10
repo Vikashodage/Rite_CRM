@@ -119,7 +119,7 @@
   const when = (d, t) => pretty(d) + (t ? ` ${prettyTime(t)}` : '');
 
   // ---------- sample data (demo/sample-data.js) ----------
-  const db = { users: [], leads: [], acts: [], audit: [], trash: [], me: null, n: { u: 0, l: 0, a: 0, g: 0 } };
+  const db = { users: [], leads: [], acts: [], audit: [], trash: [], imports: [], me: null, n: { u: 0, l: 0, a: 0, g: 0 } };
   // Activity log, as on the server (src/history.js).
   const FIELD_WORDS = { business_name: 'business name', business_type: 'business type', outlets: 'outlets', city: 'city', area: 'area',
     sub_area: 'sub-area', address: 'shop no. / building', latitude: 'location', longitude: 'location', owner_name: 'owner name',
@@ -242,7 +242,8 @@
   const byNew = (a, b) => (a.date === b.date ? b.id - a.id : a.date < b.date ? 1 : -1);
   const out = (l) => {
     const last = db.acts.filter((a) => a.lead_id === l.id && a.comment && a.kind !== 'note').sort(byNew)[0];
-    return { ...l, salesperson: (db.users.find((u) => u.id === l.owner_id) || {}).name, last_comment: last ? last.comment : null };
+    const sheet = !last && l.import_id ? db.acts.find((a) => a.lead_id === l.id && a.kind === 'note') : null;
+    return { ...l, salesperson: (db.users.find((u) => u.id === l.owner_id) || {}).name, last_comment: last ? last.comment : sheet ? sheet.comment : null };
   };
   const history = (l) =>
     db.acts.filter((a) => a.lead_id === l.id).sort(byNew).map((a) => ({ ...a, user_name: (db.users.find((u) => u.id === a.user_id) || {}).name }));
@@ -401,7 +402,7 @@
 
   function activity(userId, t) {
     const count = (kind, from) => db.acts.filter((a) => a.kind === kind && a.date >= from && a.date <= t && (!userId || a.user_id === userId)).length;
-    const fresh = (from) => db.leads.filter((l) => l.created_date >= from && l.created_date <= t && (!userId || l.created_by === userId)).length;
+    const fresh = (from) => db.leads.filter((l) => !l.import_id && l.created_date >= from && l.created_date <= t && (!userId || l.created_by === userId)).length;
     const block = (from) => ({ visits: count('visit', from), calls: count('call', from), new_leads: fresh(from) });
     return { today: block(t), week: block(weekStart(t)), month: block(t.slice(0, 8) + '01') };
   }
@@ -722,7 +723,7 @@
             id: x.id, name: x.name, role: x.role,
             visits_today: acts.filter((a) => a.kind === 'visit' && a.date === t).length,
             calls_today: acts.filter((a) => a.kind === 'call' && a.date === t).length,
-            new_today: db.leads.filter((l) => l.created_by === x.id && l.created_date === t).length,
+            new_today: db.leads.filter((l) => !l.import_id && l.created_by === x.id && l.created_date === t).length,
             visits_week: acts.filter((a) => a.kind === 'visit' && a.date >= wk && a.date <= t).length,
             due_today: own.filter((l) => l.next_followup_date === t).length,
             overdue: own.filter((l) => l.next_followup_date && l.next_followup_date < t).length,
@@ -766,7 +767,7 @@
     }
     const days = [];
     for (let d = from; d <= to; d = addDays(d, 1)) days.push(daily.get(d) || { date: d, visits: 0, calls: 0 });
-    for (const l of db.leads) if (inRange(l.created_date) && l.created_by && (!owner || l.created_by === owner)) person(l.created_by).new_leads++;
+    for (const l of db.leads) if (!l.import_id && inRange(l.created_date) && l.created_by && (!owner || l.created_by === owner)) person(l.created_by).new_leads++;
     const mine = (l) => l && (!owner || l.owner_id === owner);
     const movedSeen = new Set();
     const wonSeen = new Set();
@@ -800,7 +801,7 @@
     }
     const funnel = { added: 0, reached: Object.fromEntries(PATH.slice(1).map((s) => [s, 0])), not_interested: 0 };
     for (const l of db.leads) {
-      if (!inRange(l.created_date) || !mine(l)) continue;
+      if (l.import_id || !inRange(l.created_date) || !mine(l)) continue;
       funnel.added++;
       const seen = [l.status, ...db.acts.filter((a) => a.lead_id === l.id && a.status_after).map((a) => a.status_after)];
       const furthest = Math.max(...seen.map((s) => PATH.indexOf(s)));
@@ -824,6 +825,103 @@
       funnel,
       lost_reasons: [...lost.values()].map((e) => ({ reason: e.reason, n: e.ids.size })).sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason)),
     };
+  });
+
+
+  // ---------- import from Excel (same rules as src/import.js, from the shared src/import-core.js) ----------
+  let upload = null;
+  async function readSheetHere(file) {
+    const S = window.RiteSheet;
+    const b = new Uint8Array(await file.arrayBuffer());
+    S.checkFile(b, file.name);
+    if (!S.isZip(b)) return S.tidy(S.csvRows(S.decodeText(b)));
+    if (typeof DecompressionStream === 'undefined') throw new E(400, 'This browser cannot open .xlsx files in the preview. Save the sheet as .csv and try that.');
+    const texts = new Map();
+    let total = 0;
+    for (const [name, f] of S.zipEntries(b)) {
+      if (!/\.(xml|rels)$/.test(name)) continue;
+      let data = f.data;
+      if (f.method === 8) {
+        try {
+          data = new Uint8Array(await new Response(new Blob([f.data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+        } catch { throw new E(400, 'The Excel file is damaged.'); }
+      }
+      total += data.length;
+      if (total > S.MAX_UNZIPPED) throw new E(400, 'The Excel file is too large.');
+      texts.set(name, new TextDecoder().decode(data));
+    }
+    return S.tidy(S.xlsxRows((n) => (texts.has(n) ? texts.get(n) : null)));
+  }
+  route('POST', /^\/import\/upload$/, async (q, b) => {
+    admin();
+    const file = b.__file;
+    if (!file) throw new E(400, 'Choose a file.');
+    if (file.size > 8 * 1024 * 1024) throw new E(413, 'Request is too large.');
+    const sheet = window.RiteImport.prepare(await readSheetHere(file));
+    upload = { token: Math.random().toString(36).slice(2), name: file.name || 'sheet', header: sheet.header, rows: sheet.rows };
+    return { token: upload.token, file_name: upload.name, header: sheet.header, header_row: sheet.header_row, rows: sheet.rows.length,
+      sample: sheet.sample, mapping: sheet.mapping, fields: window.RiteImport.FIELDS };
+  });
+  const importPlan = (b) => {
+    admin();
+    if (!upload || b.token !== upload.token) throw new E(410, 'That upload has expired. Choose the file again.');
+    return window.RiteImport.planImport({
+      header: upload.header, rows: upload.rows, body: b, today: today(),
+      team: db.users.map((u) => ({ id: u.id, name: u.name, mobile: u.mobile, city: u.city, role: u.role, active: !!u.active })),
+      leads: db.leads.map((l) => ({ ...l, salesperson: (db.users.find((u) => u.id === l.owner_id) || {}).name })),
+      statusLabels: LABELS,
+      phone: { normalize: normPhone, valid: (p) => { const n = String(p || '').replace(/\D/g, '').length; return !p || (n >= 7 && n <= 15); }, key: key10 },
+      checkLead: (l) => parseLead(l, false),
+      snap: snapPlace,
+    });
+  };
+  route('POST', /^\/import\/check$/, (q, b) => {
+    const I = window.RiteImport;
+    const p = importPlan(b);
+    const show = [...p.rows.filter((r) => r.state !== 'ready'), ...p.rows.filter((r) => r.state === 'ready').slice(0, 5)];
+    return { counts: I.summary(p), rows: show.slice(0, 300).map(I.view), stage_values: p.stage_values, salesperson_values: p.salesperson_values };
+  });
+  route('POST', /^\/import\/commit$/, (q, b) => {
+    const p = importPlan(b);
+    const ready = p.rows.filter((r) => r.state === 'ready');
+    if (!ready.length) throw new E(400, 'No rows are ready to import.');
+    const t = today();
+    const imp = { id: db.imports.length + 1, at: nowIso(), user_id: me().id, file_name: upload.name, added: ready.length, skipped: p.rows.length - ready.length, undone_at: null };
+    db.imports.push(imp);
+    for (const r of ready) {
+      const l = blankLead({ ...r.lead, owner_id: r.owner_id, created_by: me().id, created_date: t, stage_since: r.last_contact_date || t,
+        last_contact_date: r.last_contact_date, next_followup_date: r.next_followup_date, next_followup_type: r.next_followup_date ? 'visit' : null, import_id: imp.id });
+      db.leads.push(l);
+      if (r.comment) {
+        db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: me().id, kind: 'note', date: t, met_with: null, met_name: null, comment: r.comment,
+          status_after: null, status_from: l.status, quote_amount: null, lost_reason: null, created_at: nowIso() });
+      }
+    }
+    const owner = b.owner_id ? (db.users.find((u) => u.id === Number(b.owner_id)) || {}).name : null;
+    log(me().id, 'import', `Imported ${ready.length} lead${ready.length === 1 ? '' : 's'} from ${upload.name}${owner ? ` for ${owner}` : ''}${imp.skipped ? ` (${imp.skipped} skipped)` : ''}`);
+    upload = null;
+    return { import_id: imp.id, added: ready.length, ...window.RiteImport.summary(p) };
+  });
+  route('GET', /^\/imports$/, () => {
+    admin();
+    return { imports: db.imports.slice().reverse().map((x) => ({ ...x, user_name: (db.users.find((u) => u.id === x.user_id) || {}).name,
+      still_there: db.leads.filter((l) => l.import_id === x.id).length })) };
+  });
+  route('POST', /^\/imports\/(\d+)\/undo$/, (q, b, id) => {
+    admin();
+    const imp = db.imports.find((x) => x.id === Number(id));
+    if (!imp) throw new E(404, 'Import not found.');
+    const untouched = (l) => {
+      const its = db.acts.filter((a) => a.lead_id === l.id);
+      return l.updated_at === l.created_at && its.length <= 1 && its.every((a) => a.kind === 'note' && !a.status_after);
+    };
+    const gone = db.leads.filter((l) => l.import_id === imp.id && untouched(l)).map((l) => l.id);
+    db.leads = db.leads.filter((l) => !gone.includes(l.id));
+    db.acts = db.acts.filter((a) => !gone.includes(a.lead_id));
+    const kept = db.leads.filter((l) => l.import_id === imp.id).length;
+    imp.undone_at = nowIso();
+    log(me().id, 'import.undo', `Undid the import of ${imp.file_name}: removed ${gone.length} lead${gone.length === 1 ? '' : 's'}${kept ? `, kept ${kept} already worked on` : ''}`);
+    return { removed: gone.length, kept };
   });
 
   route('GET', /^\/plan$/, (q) => {
@@ -942,7 +1040,7 @@
   });
 
   // ---------- activity log and deleted leads ----------
-  const KINDS = { leads: (a) => a.startsWith('lead.') || a === 'import', team: (a) => a.startsWith('user.'), logins: (a) => a.startsWith('login'),
+  const KINDS = { leads: (a) => a.startsWith('lead.') || a.startsWith('import'), team: (a) => a.startsWith('user.'), logins: (a) => a.startsWith('login'),
     downloads: (a) => a.startsWith('export.') || a.startsWith('backup.') };
   const nameOf = (id) => (db.users.find((u) => u.id === id) || {}).name || null;
   const auditRows = (keep) => db.audit.filter(keep).sort((a, b) => b.id - a.id).map((e) => ({
@@ -996,15 +1094,19 @@
     const path = u.pathname.slice(4);
     const method = (init.method || 'GET').toUpperCase();
     let body = {};
-    try { body = init.body ? JSON.parse(init.body) : {}; } catch { return reply(400, { error: 'Invalid request.' }); }
+    if (init.body instanceof Blob) body = { __file: init.body };
+    else {
+      try { body = init.body ? JSON.parse(init.body) : {}; } catch { return reply(400, { error: 'Invalid request.' }); }
+    }
     for (const [m, re, fn] of routes) {
       const hit = m === method && path.match(re);
       if (!hit) continue;
       try {
-        return reply(method === 'POST' && /^\/(leads|users)$/.test(path) ? 201 : 200, fn(u.searchParams, body, hit[1]));
+        return reply(method === 'POST' && /^\/(leads|users)$/.test(path) ? 201 : 200, await fn(u.searchParams, body, hit[1]));
       } catch (e) {
-        if (!(e instanceof E)) console.error(e);
-        return reply(e.status || 500, { error: e instanceof E ? e.message : 'Something went wrong.' });
+        const known = e instanceof E || (e.status && e.status < 500);
+        if (!known) console.error(e);
+        return reply(known ? e.status : 500, { error: known ? e.message : 'Something went wrong.' });
       }
     }
     return reply(404, { error: 'Not found.' });
@@ -1022,7 +1124,7 @@
     const a = e.target.closest && e.target.closest('a[href^="/api/"]');
     if (a) {
       e.preventDefault();
-      toast('Excel export and backup download work in the installed app, not in this preview.');
+      toast('Downloads work in the installed app, not in this preview.');
     }
   }, true);
 

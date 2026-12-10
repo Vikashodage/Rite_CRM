@@ -14,6 +14,8 @@ let css = read('public/app.css').replace(/url\("\/fonts\/([^"]+)"\)/g, (_, f) =>
 const js = read('public/app.js');
 const sample = read('demo/sample-data.js');
 const mock = read('demo/mock-api.js');
+// The import page reads sheets in the browser with the same code the server uses.
+const shared = read('src/sheet-core.js') + '\n' + read('src/import-core.js');
 const inlineSafe = (s) => s.replace(/<\/script/gi, '<\\/script');
 
 const demoCss = `
@@ -46,6 +48,9 @@ ${demoCss}
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 ${inlineSafe(sample)}
+</script>
+<script>
+${inlineSafe(shared)}
 </script>
 <script>
 ${inlineSafe(mock)}

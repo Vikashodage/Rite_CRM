@@ -50,6 +50,15 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - How far the leads added in those dates got (Interested, Quotation sent, Closing, Converted, Onboarded, Not interested), and why leads said no.
 - Visits, calls and new leads count for whoever logged them. Stage moves, wins and money count for the lead's salesperson.
 
+**Import from Excel**
+- **Team → Import from Excel** takes an .xlsx or .csv file (old .xls: save it as .xlsx first). The first sheet is read; a title row above the headings is fine.
+- The app guesses which column is which (Shop Name, Mobile No., Next Visit, Remarks, Executive and so on). You can change any of them before anything is saved.
+- Stage words in your sheet ("Hot", "Quotation", "Won") and salesperson names ("Ravi") are matched for you, and you can change each match. Rows without a salesperson go to the person you choose.
+- Before importing you see how many rows are ready, which are already in the app (same phone number, or same name in the same area), and which have problems (no business name, no phone number). Those rows are skipped.
+- Dates are read day first (05/12/2026 is 5 December), unless the column is clearly month first. Amounts like "1.5 L", "45k" and "Rs. 60,000/-" are understood. Comments are kept on each lead.
+- "Undo this import" takes the imported leads back out, except ones someone has already visited, called, edited or moved.
+- Imported leads don't count as new leads in Reports. Download a blank template from the Import page.
+
 **Deleted leads and the activity log**
 - Deleting a lead (admin only) moves it to **Team → Deleted leads** with its whole visit history. Restore puts it back exactly as it was; "Delete for good" removes it.
 - **Team → Activity log** records what a lead's history doesn't: edits with the old and new value (a changed phone number shows both), stage moves, reassignments, deletes and restores, team changes (new people, PIN resets, deactivations), logins and locked accounts, and spreadsheet or backup downloads. Filter by person or kind. PINs and passwords are never recorded.
@@ -126,7 +135,7 @@ Everything is in one file (`rite-crm.db`).
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin
@@ -136,6 +145,8 @@ Code layout:
 - `src/history.js`: activity log and deleted leads
 - `src/backup.js`: nightly backups and sending them off the server
 - `src/reports.js`: the Reports page numbers
+- `src/sheet.js`, `src/sheet-core.js`: reading .xlsx and .csv files (no outside package)
+- `src/import.js`, `src/import-core.js`: Excel import; the `-core` files also run in the preview page
 - `public/`: the web app (plain HTML, CSS and JavaScript, no build step)
 
 ## Not in version 1

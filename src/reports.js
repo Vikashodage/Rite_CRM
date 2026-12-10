@@ -68,7 +68,8 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
     for (const r of db
       .prepare(
         `SELECT l.created_by AS uid, COUNT(*) AS n FROM leads l
-         WHERE l.created_date BETWEEN @from AND @to ${owner ? 'AND l.created_by = @owner' : ''} GROUP BY l.created_by`
+         WHERE l.created_date BETWEEN @from AND @to AND l.import_id IS NULL ${owner ? 'AND l.created_by = @owner' : ''}
+         GROUP BY l.created_by`
       )
       .all(p)) {
       if (r.uid) person(r.uid).new_leads = r.n;
@@ -121,7 +122,7 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       .prepare(
         `SELECT l.status, (SELECT GROUP_CONCAT(i.status_after) FROM interactions i
            WHERE i.lead_id = l.id AND i.status_after IS NOT NULL) AS seen
-         FROM leads l WHERE l.created_date BETWEEN @from AND @to ${byOwner}`
+         FROM leads l WHERE l.created_date BETWEEN @from AND @to AND l.import_id IS NULL ${byOwner}`
       )
       .all(p)) {
       funnel.added++;

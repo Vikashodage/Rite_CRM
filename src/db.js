@@ -263,6 +263,22 @@ const MIGRATIONS = [
     value TEXT
   );
   `,
+
+  // v8: leads imported from a spreadsheet remember which import they came from, so one import
+  // can be undone and reports don't count them as new leads added that day.
+  `
+  CREATE TABLE imports (
+    id        INTEGER PRIMARY KEY,
+    at        TEXT NOT NULL,
+    user_id   INTEGER REFERENCES users(id),
+    file_name TEXT,
+    added     INTEGER NOT NULL DEFAULT 0,
+    skipped   INTEGER NOT NULL DEFAULT 0,
+    undone_at TEXT
+  );
+  ALTER TABLE leads ADD COLUMN import_id INTEGER;
+  CREATE INDEX leads_import ON leads(import_id);
+  `,
 ];
 
 function openDb(file) {

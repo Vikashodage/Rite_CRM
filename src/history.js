@@ -36,7 +36,7 @@ const FIELD_LABELS = {
 
 // Filters on the activity page.
 const KINDS = {
-  leads: "action LIKE 'lead.%' OR action = 'import'",
+  leads: "action LIKE 'lead.%' OR action LIKE 'import%'",
   team: "action LIKE 'user.%'",
   logins: "action LIKE 'login%'",
   downloads: "action LIKE 'export.%' OR action LIKE 'backup.%'",

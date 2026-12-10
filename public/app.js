@@ -63,7 +63,12 @@
 
   async function api(method, path, body) {
     const opts = { method, headers: { 'X-Requested-With': 'rite-crm' }, credentials: 'same-origin' };
-    if (body !== undefined) {
+    if (body instanceof Blob) {
+      // A file goes up as it is, with its name in a header.
+      opts.headers['Content-Type'] = 'application/octet-stream';
+      opts.headers['X-File-Name'] = encodeURIComponent(body.name || 'sheet');
+      opts.body = body;
+    } else if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
@@ -1469,6 +1474,7 @@
         ${notice ? html`<div class="ok-box pad" role="status">${notice}</div>` : ''}
         <nav class="hub" aria-label="Admin tools">
           <a href="#/reports">Reports</a>
+          <a href="#/import">Import from Excel</a>
           <a href="#/activity">Activity log</a>
           <a href="#/deleted">Deleted leads</a>
           <a href="#/backups">Backups</a>
@@ -2149,6 +2155,215 @@
   }
 
   // ------------------------------------------------------------------
+  // Import leads from an Excel sheet
+  // ------------------------------------------------------------------
+  const colName = (i) => (i < 26 ? String.fromCharCode(65 + i) : 'A' + String.fromCharCode(65 + i - 26));
+
+  async function viewImport(params, _m, notice) {
+    if (!isAdmin()) return go('/', { replace: true });
+    const navToken = state.navToken;
+    loading('Import leads', 'team');
+    const { imports } = await api('GET', '/imports');
+    if (navToken !== state.navToken) return;
+    const team = state.meta.users.filter((u) => u.active);
+    let up = null;
+    let mapping = {};
+    let choice = {};
+    let seq = 0;
+    let last = null;
+
+    shell({
+      title: 'Import leads',
+      tab: 'team',
+      back: '/team',
+      body: html`
+        ${notice ? html`<div class="ok-box pad" role="status">${notice}</div>` : ''}
+        <div class="pad imp-intro">
+          <p>Bring in leads from an Excel sheet (.xlsx) or a CSV file. The app reads the first sheet, finds the header row and guesses which column is which. You see every problem before anything is added.</p>
+          <p class="small muted">Each lead needs a business name and at least one phone number. Dates are read day first: 05/12/2026 is 5 December. Up to 5,000 rows at a time. <a href="/api/import/template.csv" download>Download a blank template</a></p>
+          <label class="field"><span class="label">Excel or CSV file</span>
+            <input class="input" type="file" id="imp-file" accept=".xlsx,.csv,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"></label>
+          <div class="error-box" id="imp-file-err" hidden></div>
+        </div>
+        <div id="imp-work"></div>
+        ${imports.length ? html`<h2 class="section-head"><span>Past imports</span></h2>
+          <ul class="trash">${imports.map((x) => html`<li>
+            <div class="c-head">${x.file_name}</div>
+            <div class="t-meta">${fmtShort(x.at.slice(0, 10))}${x.user_name ? ` by ${x.user_name}` : ''}: ${plural(x.added, 'lead')} added${x.skipped ? `, ${x.skipped} skipped` : ''}</div>
+            ${x.undone_at
+              ? html`<div class="t-meta">Undone ${fmtShort(x.undone_at.slice(0, 10))}.${x.still_there ? ` ${plural(x.still_there, 'lead')} kept because someone had worked on them.` : ''}</div>`
+              : x.still_there ? html`<div class="btn-row"><button class="btn small secondary" type="button" data-undo="${x.id}">Undo this import</button></div>` : ''}
+          </li>`)}</ul>` : ''}`,
+    });
+
+    const work = qs('#imp-work');
+    const fieldName = (f) => (up.fields.find((x) => x[0] === f) || [f, f])[1];
+    const mapped = (f) => Object.values(mapping).includes(f);
+    const body = () => ({ token: up.token, mapping, ...choice });
+
+    function renderWork() {
+      const hasSp = mapped('salesperson');
+      const example = (i) => (up.sample.find((r) => r[i] !== '') || [])[i] || '';
+      work.innerHTML = toHtml(html`
+        <h2 class="section-head"><span>1. Match the columns</span></h2>
+        <p class="pad small muted">${up.file_name}: ${plural(up.rows, 'row')} of leads, headings on row ${up.header_row}. Check each column; choose "Don't import" for anything you don't need.</p>
+        <ul class="map-list">${up.header.map((h, i) => html`<li>
+          <div class="map-col"><span class="h">${h || `Column ${colName(i)}`}</span>${example(i) !== '' ? html`<span class="ex">${example(i)}</span>` : html`<span class="ex muted">(empty in the first rows)</span>`}</div>
+          <select class="input" data-col="${i}" aria-label="${h || `Column ${colName(i)}`} goes into">
+            <option value="">Don't import</option>
+            ${up.fields.map(([k, label]) => html`<option value="${k}" ${new Raw(mapping[i] === k ? 'selected' : '')}>${label}</option>`)}
+          </select>
+        </li>`)}</ul>
+        <h2 class="section-head"><span>2. Who gets the leads</span></h2>
+        <div class="pad">
+          ${field(hasSp ? 'Rows with no salesperson, or a name not on the team, go to' : 'Give the leads to', html`<select class="input" id="imp-owner">
+            <option value="">${hasSp ? 'Nobody: skip those rows' : 'Choose a team member'}</option>
+            ${team.map((u) => html`<option value="${u.id}" ${new Raw(String(choice.owner_id) === String(u.id) ? 'selected' : '')}>${u.name}${u.role === 'admin' ? ' (admin)' : ''}</option>`)}
+          </select>`)}
+          <label class="check-line"><input type="checkbox" id="imp-past" ${new Raw(choice.clear_past ? 'checked' : '')}> Clear next-visit dates that have already passed</label>
+        </div>
+        <div id="imp-check" aria-live="polite"></div>`);
+      check();
+    }
+
+    function renderCheck(r, error) {
+      const box = qs('#imp-check');
+      if (!box) return;
+      box.classList.remove('is-busy');
+      if (error) {
+        box.innerHTML = toHtml(html`<h2 class="section-head"><span>3. Check and import</span></h2><div class="error-box" role="alert">${error}</div>`);
+        return;
+      }
+      const c = r.counts;
+      const skip = [c.duplicates ? `${c.duplicates} already in the app` : '', c.errors ? `${c.errors} with problems` : ''].filter(Boolean);
+      const stageOpts = (cur) => html`<option value="">Choose a stage</option>${STAGES.map((st) => html`<option value="${st}" ${new Raw(cur === st ? 'selected' : '')}>${LABEL.status[st]}</option>`)}`;
+      const owner = team.find((u) => String(u.id) === String(choice.owner_id));
+      const ownerOpts = (cur) => html`<option value="">${owner ? `Use ${owner.name}` : 'Choose who'}</option>${team.map((u) => html`<option value="${u.id}" ${new Raw(String(cur) === String(u.id) ? 'selected' : '')}>${u.name}</option>`)}`;
+      const notReady = r.rows.filter((x) => x.state !== 'ready');
+      const ready = r.rows.filter((x) => x.state === 'ready');
+      box.innerHTML = toHtml(html`
+        <h2 class="section-head"><span>3. Check and import</span></h2>
+        <p class="lede"><strong>${plural(c.ready, 'lead')} ready to import.</strong>
+          ${skip.length ? html`<span class="${c.errors ? 'late' : ''}">${skip.join(' and ')} will be skipped.</span>` : ''}</p>
+        ${c.past_followups && !choice.clear_past ? html`<p class="pad small">${plural(c.past_followups, 'lead has', 'leads have')} a next visit date that has already passed. They will show as overdue. To drop those dates, tick "Clear next-visit dates that have already passed" above.</p>` : ''}
+        ${r.stage_values.length ? html`<h3 class="sub-head">Stage words in your sheet</h3>
+          <ul class="map-list">${r.stage_values.map((v) => html`<li>
+            <div class="map-col"><span class="h">${v.value}</span><span class="ex">${plural(v.n, 'row')}</span></div>
+            <select class="input" data-stage="${v.value}" aria-label="Stage for ${v.value}">${stageOpts(choice.stage_map[v.value] || v.stage || '')}</select>
+          </li>`)}</ul>` : ''}
+        ${r.salesperson_values.length ? html`<h3 class="sub-head">Salesperson names in your sheet</h3>
+          <ul class="map-list">${r.salesperson_values.map((v) => html`<li>
+            <div class="map-col"><span class="h">${v.value}</span><span class="ex">${plural(v.n, 'row')}</span></div>
+            <select class="input" data-sp="${v.value}" aria-label="Team member for ${v.value}">${ownerOpts(choice.owner_map[v.value] || v.user_id || '')}</select>
+          </li>`)}</ul>` : ''}
+        ${notReady.length ? html`<h3 class="sub-head">Skipped rows${notReady.length < c.duplicates + c.errors ? ` (first ${notReady.length})` : ''}</h3>
+          <ul class="imp-rows">${notReady.map((x) => html`<li class="is-${x.state}">
+            <div class="c-head">Row ${x.n}: ${x.business_name || '(no business name)'}</div>
+            ${x.problems.map((p) => html`<div class="t-meta">${p}.</div>`)}
+            ${x.duplicate ? html`<div class="t-meta">${x.duplicate_id ? html`<a href="#/leads/${x.duplicate_id}">${x.duplicate}</a>` : x.duplicate}.</div>` : ''}
+          </li>`)}</ul>
+          <p class="pad small muted">Fix these in your sheet and import it again later: rows already added will show as "already in the app" and be skipped.</p>` : ''}
+        ${ready.length ? html`<h3 class="sub-head">First leads to be added</h3>
+          <ul class="imp-rows">${ready.map((x) => html`<li class="is-ready">
+            <div class="c-head">${x.business_name}</div>
+            <div class="t-meta">${[x.place, x.phone ? fmtPhone(x.phone) : '', LABEL.status[x.stage], x.salesperson, x.next_followup_date ? `next visit ${fmtShort(x.next_followup_date)}` : ''].filter(Boolean).join(', ')}</div>
+            ${x.warnings.map((w) => html`<div class="t-meta muted">${w}.</div>`)}
+          </li>`)}</ul>` : ''}
+        ${c.warnings ? html`<p class="pad small muted">${plural(c.warnings, 'row has', 'rows have')} a small fix, such as a date or amount that couldn't be read and was left empty.</p>` : ''}
+        <div class="detail-actions"><button class="btn" type="button" id="imp-go" ${new Raw(c.ready ? '' : 'disabled')}>Import ${plural(c.ready, 'lead')}</button></div>`);
+    }
+
+    async function check() {
+      const my = ++seq;
+      const box = qs('#imp-check');
+      if (box && last) box.classList.add('is-busy');
+      try {
+        const r = await api('POST', '/import/check', body());
+        if (my !== seq) return;
+        last = r;
+        renderCheck(r);
+      } catch (err) {
+        if (my !== seq) return;
+        if (err.status === 410) return viewImport(params, _m, 'That file was open too long. Choose it again.');
+        renderCheck(null, err.message);
+      }
+    }
+
+    on('#imp-file', 'change', async (e) => {
+      const file = e.target.files[0];
+      const errBox = qs('#imp-file-err');
+      errBox.hidden = true;
+      if (!file) return;
+      if (file.size > 8 * 1024 * 1024) {
+        errBox.textContent = 'That file is over 8 MB. Delete unused sheets and columns, or split it, then try again.';
+        errBox.hidden = false;
+        return;
+      }
+      work.innerHTML = toHtml(html`<p class="pad muted">Reading ${file.name}…</p>`);
+      try {
+        up = await api('POST', '/import/upload', file);
+        mapping = { ...up.mapping };
+        choice = { owner_id: '', clear_past: false, stage_map: {}, owner_map: {} };
+        last = null;
+        renderWork();
+      } catch (err) {
+        work.innerHTML = '';
+        errBox.textContent = err.message;
+        errBox.hidden = false;
+      }
+    });
+
+    work.addEventListener('change', (e) => {
+      const t = e.target;
+      if (t.dataset.col !== undefined) {
+        const i = t.dataset.col;
+        // One column per field: choosing a field here clears it from any other column.
+        for (const [k, v] of Object.entries(mapping)) if (v === t.value && k !== i) delete mapping[k];
+        if (t.value) mapping[i] = t.value;
+        else delete mapping[i];
+        return renderWork();
+      }
+      if (t.id === 'imp-owner') {
+        choice.owner_id = t.value;
+        return renderWork();
+      }
+      if (t.id === 'imp-past') choice.clear_past = t.checked;
+      if (t.dataset.stage !== undefined) choice.stage_map[t.dataset.stage] = t.value || undefined;
+      if (t.dataset.sp !== undefined) choice.owner_map[t.dataset.sp] = t.value || undefined;
+      check();
+    });
+
+    work.addEventListener('click', async (e) => {
+      if (e.target.id !== 'imp-go') return;
+      const btn = e.target;
+      btn.disabled = true;
+      btn.textContent = 'Importing…';
+      try {
+        const r = await api('POST', '/import/commit', body());
+        viewImport(params, _m, `Added ${plural(r.added, 'lead')} from ${up.file_name}.${r.duplicates + r.errors ? ` Skipped ${r.duplicates + r.errors}.` : ''} If something looks wrong, "Undo this import" below takes them out again.`);
+      } catch (err) {
+        if (err.status === 410) return viewImport(params, _m, 'That file was open too long. Choose it again.');
+        toast(err.message);
+        btn.disabled = false;
+        btn.textContent = 'Try again';
+      }
+    });
+
+    on('[data-undo]', 'click', async (e) => {
+      const btn = e.currentTarget;
+      if (!confirm('Take out the leads from this import that nobody has worked on yet? Leads with a visit, call, edit or stage change stay.')) return;
+      btn.disabled = true;
+      try {
+        const r = await api('POST', `/imports/${btn.dataset.undo}/undo`);
+        viewImport(params, _m, `Removed ${plural(r.removed, 'lead')}.${r.kept ? ` Kept ${r.kept} that someone had already worked on.` : ''}`);
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
   // Router
   // ------------------------------------------------------------------
   const routes = [
@@ -2165,6 +2380,7 @@
     [/^\/deleted$/, viewDeleted, 'Deleted leads', 'team'],
     [/^\/backups$/, viewBackups, 'Backups', 'team'],
     [/^\/reports$/, viewReports, 'Reports', 'team'],
+    [/^\/import$/, viewImport, 'Import leads', 'team'],
   ];
 
   async function route() {

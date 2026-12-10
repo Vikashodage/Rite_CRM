@@ -55,6 +55,12 @@ function client(at) {
       assert.equal(r.status, 200, `login ${username}: ${JSON.stringify(r.data)}`);
       return r;
     },
+    upload: async (p, buf, name) => {
+      const headers = { 'X-Requested-With': 'rite-crm', 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(name) };
+      if (cookie) headers.Cookie = cookie;
+      const res = await fetch((at || base) + '/api' + p, { method: 'POST', headers, body: buf });
+      return { status: res.status, data: await res.json() };
+    },
     pinLogin: async (mobile, pin) => {
       const r = await call('POST', '/login', { mobile, pin });
       assert.equal(r.status, 200, `login ${mobile}: ${JSON.stringify(r.data)}`);
@@ -994,6 +1000,155 @@ test('reports: visits per day, the funnel, money in the pipeline, per person', a
     const csv = await f.boss.get(`/reports/people.csv?from=${yesterday}&to=${t}`);
     assert.match(csv.data, /Salesperson,Visits,Calls/);
     assert.match(csv.data, /Asha Rao,4,2,2,2\.0,3,2,1,50000,1,1,80000/);
+  } finally {
+    f.close();
+  }
+});
+
+test('import: reading dates, amounts, stages, phone cells, headers and CSV files', () => {
+  const I = require('../src/import-core');
+  const { readSheet } = require('../src/sheet');
+  const t = '2026-12-10';
+  assert.equal(I.dateOf('05/12/2026', t), '2026-12-05'); // day first, as in India
+  assert.equal(I.dateOf('5-1-27', t), '2027-01-05');
+  assert.equal(I.dateOf('12/31/2026', t, true), '2026-12-31');
+  assert.equal(I.dateOf('15th Jan 2027', t), '2027-01-15');
+  assert.equal(I.dateOf('Jan 15', t), '2026-01-15');
+  assert.equal(I.dateOf('2027-01-15 10:30', t), '2027-01-15');
+  assert.equal(I.dateOf(46036, t), '2026-01-14'); // an Excel date number
+  assert.equal(I.dateOf('31/02/2027', t), undefined);
+  assert.equal(I.dateOf('next week', t), undefined);
+  assert.equal(I.monthFirstColumn(['12/31/2026', '01/05/2027']), true);
+  assert.equal(I.monthFirstColumn(['31/12/2026', '01/05/2027']), false);
+  assert.equal(I.amountOf('₹1,50,000'), 150000);
+  assert.equal(I.amountOf('1.5 L'), 150000);
+  assert.equal(I.amountOf('45k'), 45000);
+  assert.equal(I.amountOf('Rs. 60,000/-'), 60000);
+  assert.equal(I.amountOf(2.5e6), 2500000);
+  assert.ok(Number.isNaN(I.amountOf('call for price')));
+  assert.equal(I.stageOf(''), 'visited');
+  assert.equal(I.stageOf('Not Intrested'), 'not_interested');
+  assert.equal(I.stageOf('Quotation Sent'), 'quotation_sent');
+  assert.equal(I.stageOf('WON'), 'converted');
+  assert.equal(I.stageOf('maybe later'), null);
+  assert.deepEqual(I.phonesOf('98200 22222 / 98200 33333'), ['98200 22222', '98200 33333']);
+  assert.deepEqual(I.phonesOf(9820011111), ['9820011111']);
+  assert.deepEqual(I.guessMapping(['Name', 'Owner Mobile No. (WhatsApp)', 'Mobile', 'Date of next visit', 'Remarks / feedback', 'Assigned to']), {
+    0: 'business_name', 1: 'owner_mobile', 2: 'business_mobile', 3: 'next_followup_date', 4: 'comment', 5: 'salesperson',
+  });
+  // CSV: quotes, commas inside a cell, semicolons, and an old Excel save that isn't UTF-8.
+  assert.deepEqual(readSheet(Buffer.from('﻿Shop,Remarks\r\n"Cafe, Bar","said ""call later"""\r\n'), 'a.csv'), [
+    ['Shop', 'Remarks'],
+    ['Cafe, Bar', 'said "call later"'],
+  ]);
+  assert.deepEqual(readSheet(Buffer.from('Shop;Area\nCafe;Powai\n'), 'b.csv'), [['Shop', 'Area'], ['Cafe', 'Powai']]);
+  assert.deepEqual(readSheet(Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x0a]), 'c.csv'), [['Café']]);
+  assert.throws(() => readSheet(Buffer.from('not a spreadsheet'), 'old.xls'), /old \.xls file/);
+});
+
+test('import: an Excel sheet becomes leads; problems and duplicates are shown first; undo', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const f = await freshServer();
+  try {
+    const add = async (name, mobile, pin) => (await f.boss.post('/users', { name, mobile, city: 'Mumbai', pin })).data.user;
+    const ravi = await add('Ravi Patil', '9811100081', '582914');
+    const priya = await add('Priya Deshmukh', '9811100082', '693027');
+    const existing = (await f.boss.post('/leads', { business_name: 'Spice Route', business_mobile: '9820044444', owner_id: ravi.id })).data.lead;
+    const xlsx = fs.readFileSync(path.join(__dirname, 'fixtures', 'leads.xlsx'));
+
+    // Salespeople can't import.
+    const r = client(f.at);
+    await r.pinLogin('9811100081', '582914');
+    assert.equal((await r.upload('/import/upload', xlsx, 'leads.xlsx')).status, 403);
+
+    const up = await f.boss.upload('/import/upload', xlsx, 'leads.xlsx');
+    assert.equal(up.status, 200, JSON.stringify(up.data));
+    assert.equal(up.data.header_row, 3); // the title row above the header is skipped
+    assert.equal(up.data.rows, 6);
+    assert.equal(up.data.mapping[1], 'business_name');
+    assert.equal(up.data.mapping[6], 'owner_mobile');
+    assert.equal(up.data.mapping[13], 'salesperson');
+    const base = { token: up.data.token, mapping: up.data.mapping };
+
+    // Without a default salesperson, unknown names and empty cells can't be placed.
+    let c = (await f.boss.post('/import/check', base)).data;
+    assert.deepEqual(
+      { ready: c.counts.ready, duplicates: c.counts.duplicates, errors: c.counts.errors },
+      { ready: 2, duplicates: 1, errors: 3 }
+    );
+    const byName = Object.fromEntries(c.salesperson_values.map((x) => [x.value, x.user_id]));
+    assert.deepEqual(byName, { Ravi: ravi.id, priya: priya.id, 'Ravi Patil': ravi.id, 'Unknown Guy': null });
+    assert.deepEqual(Object.fromEntries(c.stage_values.map((x) => [x.value, x.stage])), {
+      Interested: 'interested', Quotation: 'quotation_sent', Hot: 'interested', 'Not interested': 'not_interested',
+      visited: 'visited', Won: 'converted',
+    });
+    assert.equal(c.rows[0].state, 'error'); // problems come first
+    assert.ok(c.rows.find((x) => x.business_name === 'Gold Gym').problems.includes('No phone number'));
+    assert.match(c.rows.find((x) => x.business_name === 'Cafe Mocha Two').duplicate, /Same number as row 5/);
+
+    // With a default salesperson, and "Unknown Guy" pointed at Ravi.
+    const choices = { ...base, owner_id: priya.id, owner_map: { 'Unknown Guy': ravi.id } };
+    c = (await f.boss.post('/import/check', choices)).data;
+    assert.deepEqual({ ready: c.counts.ready, duplicates: c.counts.duplicates, errors: c.counts.errors }, { ready: 3, duplicates: 2, errors: 1 });
+    const spice = c.rows.find((x) => x.business_name === 'Spice Route');
+    assert.equal(spice.duplicate_id, existing.id);
+
+    const done = await f.boss.post('/import/commit', choices);
+    assert.equal(done.status, 201, JSON.stringify(done.data));
+    assert.equal(done.data.added, 3);
+    // The upload is used up.
+    assert.equal((await f.boss.post('/import/commit', choices)).status, 410);
+
+    const leads = (await f.boss.get('/leads?limit=50')).data.leads;
+    const get = (name) => leads.find((l) => l.business_name === name);
+    const cafe = get('Cafe Mocha');
+    assert.equal(cafe.salesperson, 'Priya Deshmukh');
+    assert.equal(cafe.status, 'quotation_sent');
+    assert.equal(cafe.quote_amount, 150000);
+    assert.equal(cafe.owner_mobile, '9820022222');
+    assert.equal(cafe.next_followup_date, '2027-01-20');
+    assert.equal(cafe.last_contact_date, '2026-11-28');
+    assert.equal(cafe.last_comment, 'Sent rates on WhatsApp\nOther number: 9820033333');
+    const sai = get('Hotel Sai Palace');
+    assert.equal(sai.salesperson, 'Ravi Patil');
+    assert.equal(sai.business_mobile, '2228501111');
+    assert.equal(sai.next_followup_date, '2027-01-15'); // a real Excel date cell
+    assert.equal(sai.city, 'Mumbai');
+    const lodge = get('Lodge Comfort');
+    assert.equal(lodge.status, 'converted');
+    assert.equal(lodge.quote_amount, 60000);
+    assert.equal(lodge.salesperson, 'Priya Deshmukh');
+    assert.ok(!get('Gold Gym') && !get('Cafe Mocha Two'));
+
+    // Ravi sees only his own imported lead.
+    const mine = (await r.get('/leads')).data.leads.map((l) => l.business_name).sort();
+    assert.deepEqual(mine, ['Hotel Sai Palace', 'Spice Route']);
+
+    // Imported leads aren't "new leads added today" in reports.
+    const rep = (await f.boss.get('/reports')).data;
+    assert.equal(rep.totals.new_leads, 1);
+    assert.equal(rep.funnel.added, 1);
+
+    const log = (await f.boss.get('/audit?kind=leads')).data.entries.map((e) => e.summary);
+    assert.ok(log.includes('Imported 3 leads from leads.xlsx for Priya Deshmukh (3 skipped)'), log.join(' | '));
+
+    // Undo keeps leads someone has already worked on.
+    const p = client(f.at);
+    await p.pinLogin('9811100082', '693027');
+    assert.equal((await p.post(`/leads/${lodge.id}/interactions`, { comment: 'Setup on Monday' })).status, 201);
+    const imports = (await f.boss.get('/imports')).data.imports;
+    assert.equal(imports[0].added, 3);
+    const undo = await f.boss.post(`/imports/${imports[0].id}/undo`, {});
+    assert.deepEqual(undo.data, { removed: 2, kept: 1 });
+    const left = (await f.boss.get('/leads?limit=50')).data.leads.map((l) => l.business_name).sort();
+    assert.deepEqual(left, ['Lodge Comfort', 'Spice Route']);
+
+    // Files that can't be read say why.
+    assert.match((await f.boss.upload('/import/upload', Buffer.from('Shop,Area\n'), 'empty.csv')).data.error, /No rows found/);
+    assert.match((await f.boss.upload('/import/upload', Buffer.from('xx'), 'old.xls')).data.error, /Save As/);
+    const noPhone = await f.boss.upload('/import/upload', Buffer.from('Shop,Area\nCafe,Powai\n'), 'x.csv');
+    assert.match((await f.boss.post('/import/check', { token: noPhone.data.token, mapping: noPhone.data.mapping, owner_id: ravi.id })).data.error, /phone number/);
   } finally {
     f.close();
   }

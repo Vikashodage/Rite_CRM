@@ -25,6 +25,7 @@ const compression = require('compression');
 const { createAudit, registerHistory, NEXT_LEAD_ID } = require('./history');
 const { createBackups } = require('./backup');
 const { registerReports } = require('./reports');
+const { registerImport } = require('./import');
 const U = require('./util');
 const { HttpError, str } = U;
 
@@ -64,15 +65,18 @@ const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.outlets
   l.area, l.sub_area, l.address, l.latitude, l.longitude, l.owner_name, l.owner_mobile,
   l.manager_name, l.manager_mobile, l.staff_name, l.staff_mobile, l.business_mobile,
   l.next_followup_date, l.next_followup_time, l.next_followup_type, l.next_followup_note,
-  l.quote_amount, l.lost_reason, l.stage_since, l.last_contact_date, l.created_date, l.created_at,
+  l.quote_amount, l.lost_reason, l.stage_since, l.last_contact_date, l.created_date, l.created_at, l.import_id,
   l.updated_at, u.name AS salesperson`;
 
 const FOLLOWUP_ORDER = `l.next_followup_date, l.next_followup_time IS NULL, l.next_followup_time,
   l.next_followup_type DESC, l.business_name COLLATE NOCASE`;
 
-const LAST_COMMENT = `(SELECT i.comment FROM interactions i
+// The latest visit or call comment; for an imported lead not yet visited, the comment from the sheet.
+const LAST_COMMENT = `COALESCE((SELECT i.comment FROM interactions i
   WHERE i.lead_id = l.id AND i.comment IS NOT NULL AND i.kind != 'note'
-  ORDER BY i.date DESC, i.id DESC LIMIT 1) AS last_comment`;
+  ORDER BY i.date DESC, i.id DESC LIMIT 1),
+  CASE WHEN l.import_id IS NOT NULL THEN (SELECT i.comment FROM interactions i
+    WHERE i.lead_id = l.id AND i.kind = 'note' ORDER BY i.id LIMIT 1) END) AS last_comment`;
 
 function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKey, env = process.env, backupDir }) {
   const app = express();
@@ -965,7 +969,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const newLeads = (from) =>
       db
         .prepare(
-          `SELECT COUNT(*) AS n FROM leads l WHERE l.created_date >= ? AND l.created_date <= ? ${
+          `SELECT COUNT(*) AS n FROM leads l WHERE l.created_date >= ? AND l.created_date <= ? AND l.import_id IS NULL ${
             userId ? 'AND l.created_by = ?' : ''
           }`
         )
@@ -1061,7 +1065,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
           `SELECT u.id, u.name, u.role,
             (SELECT COUNT(*) FROM interactions i WHERE i.user_id = u.id AND i.kind = 'visit' AND i.date = @today) AS visits_today,
             (SELECT COUNT(*) FROM interactions i WHERE i.user_id = u.id AND i.kind = 'call' AND i.date = @today) AS calls_today,
-            (SELECT COUNT(*) FROM leads l WHERE l.created_by = u.id AND l.created_date = @today) AS new_today,
+            (SELECT COUNT(*) FROM leads l WHERE l.created_by = u.id AND l.created_date = @today AND l.import_id IS NULL) AS new_today,
             (SELECT COUNT(*) FROM interactions i WHERE i.user_id = u.id AND i.kind = 'visit' AND i.date >= @week AND i.date <= @today) AS visits_week,
             (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.next_followup_date = @today) AS due_today,
             (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.next_followup_date < @today) AS overdue,
@@ -1306,6 +1310,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   });
 
   registerReports(api, { db, requireUser, ownerFilter });
+  registerImport(api, { db, q, audit, requireAdmin, parseLead, snapPlace, statusLabels: STATUS_LABELS });
 
   api.get('/backups', requireAdmin, (req, res) => res.json(backups.status()));
 
