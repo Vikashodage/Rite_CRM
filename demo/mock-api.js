@@ -734,6 +734,98 @@
     return o;
   });
 
+  // Same counting rules as src/reports.js: visits, calls and new leads for whoever logged them;
+  // moves, wins, the funnel and money for the lead's salesperson.
+  route('GET', /^\/reports$/, (q) => {
+    const t = today();
+    const PATH = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded'];
+    const WON = ['converted', 'onboarded'];
+    let from = isDate(q.get('from')) ? q.get('from') : t.slice(0, 8) + '01';
+    let to = isDate(q.get('to')) ? q.get('to') : t;
+    if (to > t) to = t;
+    if (from > to) [from, to] = [to, from];
+    const span = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
+    if (span(from, to) >= 366) from = addDays(to, -365);
+    const owner = ownerOf(q);
+    const inRange = (d) => d >= from && d <= to;
+    const leadOf = (id) => db.leads.find((l) => l.id === id);
+    const blank = (id) => ({ id, visits: 0, calls: 0, days_active: 0, new_leads: 0,
+      moved: Object.fromEntries([...PATH.slice(1), 'not_interested'].map((s) => [s, 0])), won: 0, won_value: 0, open_quotes: 0, open_value: 0 });
+    const people = new Map();
+    const person = (id) => { if (!people.has(id)) people.set(id, blank(id)); return people.get(id); };
+    const daily = new Map();
+    const worked = new Set();
+    for (const a of db.acts) {
+      if (!inRange(a.date) || (a.kind !== 'visit' && a.kind !== 'call') || (owner && a.user_id !== owner)) continue;
+      const x = person(a.user_id);
+      x[a.kind === 'visit' ? 'visits' : 'calls']++;
+      if (!worked.has(a.user_id + '|' + a.date)) { worked.add(a.user_id + '|' + a.date); x.days_active++; }
+      const d = daily.get(a.date) || { date: a.date, visits: 0, calls: 0 };
+      d[a.kind === 'visit' ? 'visits' : 'calls']++;
+      daily.set(a.date, d);
+    }
+    const days = [];
+    for (let d = from; d <= to; d = addDays(d, 1)) days.push(daily.get(d) || { date: d, visits: 0, calls: 0 });
+    for (const l of db.leads) if (inRange(l.created_date) && l.created_by && (!owner || l.created_by === owner)) person(l.created_by).new_leads++;
+    const mine = (l) => l && (!owner || l.owner_id === owner);
+    const movedSeen = new Set();
+    const wonSeen = new Set();
+    const lost = new Map();
+    for (const a of db.acts) {
+      const l = leadOf(a.lead_id);
+      if (!inRange(a.date) || !mine(l) || !a.status_after) continue;
+      if (a.status_from && a.status_after !== a.status_from) {
+        const k = `${l.id}|${a.status_after}`;
+        if (!movedSeen.has(k) && a.status_after in person(l.owner_id).moved) { movedSeen.add(k); person(l.owner_id).moved[a.status_after]++; }
+      }
+      if (WON.includes(a.status_after) && !WON.includes(a.status_from) && !wonSeen.has(l.id)) {
+        wonSeen.add(l.id);
+        person(l.owner_id).won++;
+        person(l.owner_id).won_value += l.quote_amount || 0;
+      }
+      if (a.status_after === 'not_interested' && a.status_from !== 'not_interested') {
+        const r = a.lost_reason || 'No reason given';
+        const e = lost.get(r.toLowerCase()) || { reason: r, ids: new Set() };
+        e.ids.add(l.id);
+        lost.set(r.toLowerCase(), e);
+      }
+    }
+    const pipeline = { quotation_sent: { n: 0, value: 0 }, closing: { n: 0, value: 0 } };
+    for (const l of db.leads) {
+      if (!mine(l) || !(l.status in pipeline)) continue;
+      pipeline[l.status].n++;
+      pipeline[l.status].value += l.quote_amount || 0;
+      person(l.owner_id).open_quotes++;
+      person(l.owner_id).open_value += l.quote_amount || 0;
+    }
+    const funnel = { added: 0, reached: Object.fromEntries(PATH.slice(1).map((s) => [s, 0])), not_interested: 0 };
+    for (const l of db.leads) {
+      if (!inRange(l.created_date) || !mine(l)) continue;
+      funnel.added++;
+      const seen = [l.status, ...db.acts.filter((a) => a.lead_id === l.id && a.status_after).map((a) => a.status_after)];
+      const furthest = Math.max(...seen.map((s) => PATH.indexOf(s)));
+      for (let k = 1; k <= furthest; k++) funnel.reached[PATH[k]]++;
+      if (l.status === 'not_interested') funnel.not_interested++;
+    }
+    if (!owner) for (const u of db.users) if (u.active && u.role === 'sales') person(u.id);
+    const rows = [...people.values()].map((x) => {
+      const u = db.users.find((y) => y.id === x.id) || { name: 'Unknown', role: 'sales', active: false };
+      return { ...x, name: u.name, role: u.role, active: !!u.active };
+    }).sort((a, b) => (a.role === 'admin') - (b.role === 'admin') || b.visits + b.calls - (a.visits + a.calls) || a.name.localeCompare(b.name));
+    const sum = (k) => rows.reduce((n, x) => n + x[k], 0);
+    return {
+      from, to, today: t,
+      owner: owner ? { id: owner, name: (db.users.find((u) => u.id === owner) || {}).name || null } : null,
+      days,
+      people: rows,
+      totals: { visits: sum('visits'), calls: sum('calls'), new_leads: sum('new_leads'), won: sum('won'), won_value: sum('won_value'),
+        moved: Object.fromEntries(Object.keys(blank(0).moved).map((s) => [s, rows.reduce((n, x) => n + x.moved[s], 0)])) },
+      pipeline,
+      funnel,
+      lost_reasons: [...lost.values()].map((e) => ({ reason: e.reason, n: e.ids.size })).sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason)),
+    };
+  });
+
   route('GET', /^\/plan$/, (q) => {
     const t = today();
     const from = isDate(q.get('from')) ? q.get('from') : t;

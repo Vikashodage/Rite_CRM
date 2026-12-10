@@ -43,6 +43,13 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - Logins last 30 days on each phone, so people rarely type their PIN. Changing a PIN or deactivating someone signs them out everywhere.
 - No SMS or OTP service is needed, so there is nothing to register and no cost per login.
 
+**Reports**
+- **Team → Reports** (salespeople: **Me → My report**) for this week, this month, last month, the last 3 months or any dates.
+- Totals for visits, calls, new leads, deals won (count and ₹) and open quotations today, then a day-by-day chart of visits and calls (weekly over two months), with a table view.
+- Per salesperson: visits, calls, days worked, visits per day worked, new leads, quotations sent, wins, won ₹ and open ₹. Tap a name to see only theirs; download the table for Excel.
+- How far the leads added in those dates got (Interested, Quotation sent, Closing, Converted, Onboarded, Not interested), and why leads said no.
+- Visits, calls and new leads count for whoever logged them. Stage moves, wins and money count for the lead's salesperson.
+
 **Deleted leads and the activity log**
 - Deleting a lead (admin only) moves it to **Team → Deleted leads** with its whole visit history. Restore puts it back exactly as it was; "Delete for good" removes it.
 - **Team → Activity log** records what a lead's history doesn't: edits with the old and new value (a changed phone number shows both), stage moves, reassignments, deletes and restores, team changes (new people, PIN resets, deactivations), logins and locked accounts, and spreadsheet or backup downloads. Filter by person or kind. PINs and passwords are never recorded.
@@ -119,13 +126,16 @@ Everything is in one file (`rite-crm.db`).
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin
 - `src/app.js`: all API routes and access rules
 - `src/db.js`: database schema and migrations
 - `src/auth.js`: passwords and PINs (scrypt), PIN rules, sessions, login rate limit
+- `src/history.js`: activity log and deleted leads
+- `src/backup.js`: nightly backups and sending them off the server
+- `src/reports.js`: the Reports page numbers
 - `public/`: the web app (plain HTML, CSS and JavaScript, no build step)
 
 ## Not in version 1

@@ -932,3 +932,69 @@ test('backups: the admin is warned when nothing is sent off the server', async (
   assert.equal((await ravi.get('/backups')).status, 403);
   assert.equal((await ravi.post('/backups/run')).status, 403);
 });
+
+test('reports: visits per day, the funnel, money in the pipeline, per person', async () => {
+  const f = await freshServer();
+  try {
+    const add = async (name, mobile, pin) => (await f.boss.post('/users', { name, mobile, city: 'Pune', pin })).data.user;
+    const a = await add('Asha Rao', '9811100071', '582914');
+    const b = await add('Bilal Khan', '9811100072', '693027');
+    const ca = client(f.at);
+    const cb = client(f.at);
+    await ca.pinLogin('9811100071', '582914');
+    await cb.pinLogin('9811100072', '693027');
+    const t = U.today();
+    const yesterday = U.addDays(t, -1);
+    const visit = (extra = {}) => ({ comment: 'Met them', date: t, ...extra });
+    // Asha: three leads. One goes all the way to Onboarded, one to Quotation sent, one says no.
+    const l1 = (await ca.post('/leads', { business_name: 'One', business_mobile: '9822000101', visit: visit({ status: 'interested', date: yesterday }) })).data.lead;
+    await ca.post(`/leads/${l1.id}/interactions`, visit({ kind: 'call', status: 'quotation_sent', quote_amount: 50000 }));
+    await ca.post(`/leads/${l1.id}/stage`, { status: 'converted', comment: 'Signed' });
+    await ca.post(`/leads/${l1.id}/stage`, { status: 'onboarded', comment: 'Live' });
+    const l2 = (await ca.post('/leads', { business_name: 'Two', business_mobile: '9822000102', visit: visit() })).data.lead;
+    await ca.post(`/leads/${l2.id}/interactions`, visit({ status: 'quotation_sent', quote_amount: 80000 }));
+    const l3 = (await ca.post('/leads', { business_name: 'Three', business_mobile: '9822000103', visit: visit() })).data.lead;
+    await ca.post(`/leads/${l3.id}/interactions`, visit({ kind: 'call', status: 'not_interested', lost_reason: 'Price too high' }));
+    // Bilal: one lead, still visited.
+    await cb.post('/leads', { business_name: 'Four', business_mobile: '9822000104', visit: visit() });
+
+    const r = (await f.boss.get(`/reports?from=${yesterday}&to=${t}`)).data;
+    assert.equal(r.from, yesterday);
+    assert.equal(r.days.length, 2);
+    assert.deepEqual(r.days.map((d) => d.visits + d.calls), [1, 6]);
+    assert.equal(r.totals.visits, 5);
+    assert.equal(r.totals.calls, 2);
+    assert.equal(r.totals.new_leads, 4);
+    assert.deepEqual(r.funnel, {
+      added: 4,
+      reached: { interested: 2, quotation_sent: 2, closing: 1, converted: 1, onboarded: 1 }, // "got at least this far"
+      not_interested: 1,
+    });
+    assert.equal(r.totals.won, 1);
+    assert.equal(r.totals.won_value, 50000);
+    assert.deepEqual(r.pipeline.quotation_sent, { n: 1, value: 80000 });
+    assert.deepEqual(r.lost_reasons, [{ reason: 'Price too high', n: 1 }]);
+    const asha = r.people.find((x) => x.id === a.id);
+    assert.equal(asha.days_active, 2);
+    assert.equal(asha.moved.quotation_sent, 2);
+    assert.equal(r.people[0].id, a.id, 'busiest first');
+    assert.ok(r.people.some((x) => x.id === b.id && x.visits === 1));
+    // The admin can narrow to one person; a salesperson only ever sees their own numbers.
+    const onlyB = (await f.boss.get(`/reports?from=${yesterday}&to=${t}&owner=${b.id}`)).data;
+    assert.equal(onlyB.totals.visits, 1);
+    assert.equal(onlyB.funnel.added, 1);
+    const own = (await cb.get(`/reports?from=${yesterday}&to=${t}&owner=${a.id}`)).data;
+    assert.equal(own.owner.id, b.id);
+    assert.equal(own.totals.won, 0);
+    assert.equal(own.people.length, 1);
+    // Bad and future dates are put right.
+    const fixed = (await f.boss.get(`/reports?from=nope&to=2999-01-01`)).data;
+    assert.equal(fixed.to, t);
+    assert.equal(fixed.from, U.monthStart(t));
+    const csv = await f.boss.get(`/reports/people.csv?from=${yesterday}&to=${t}`);
+    assert.match(csv.data, /Salesperson,Visits,Calls/);
+    assert.match(csv.data, /Asha Rao,4,2,2,2\.0,3,2,1,50000,1,1,80000/);
+  } finally {
+    f.close();
+  }
+});

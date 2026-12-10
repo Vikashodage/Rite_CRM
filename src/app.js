@@ -24,6 +24,7 @@ const {
 const compression = require('compression');
 const { createAudit, registerHistory, NEXT_LEAD_ID } = require('./history');
 const { createBackups } = require('./backup');
+const { registerReports } = require('./reports');
 const U = require('./util');
 const { HttpError, str } = U;
 
@@ -1303,6 +1304,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     res.setHeader('Content-Disposition', `attachment; filename="rite-crm-leads-${U.today()}.csv"`);
     res.send('﻿' + lines.join('\r\n'));
   });
+
+  registerReports(api, { db, requireUser, ownerFilter });
 
   api.get('/backups', requireAdmin, (req, res) => res.json(backups.status()));
 

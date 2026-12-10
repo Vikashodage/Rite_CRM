@@ -488,10 +488,10 @@
   }
 
   // Next follow-up picker shared by "new lead", "log visit" and "change date".
-  function movesLine(m) {
+  function movesLine(m, when = 'this week') {
     if (!m) return '';
     const parts = STAGES.filter((st) => st !== 'visited' && m[st]).map((st) => `${m[st]} to ${LABEL.status[st]}`);
-    return parts.length ? `Moved this week: ${parts.join(', ')}.` : 'No leads have moved stage this week yet.';
+    return parts.length ? `Moved ${when}: ${parts.join(', ')}.` : `No leads moved stage ${when}${when === 'this week' ? ' yet' : ''}.`;
   }
 
   // Extra details a stage needs: the price once a quotation is out, the reason when they say no.
@@ -741,7 +741,7 @@
         ${d.backup_warning ? html`<a class="warn-bar" href="#/backups">${d.backup_warning} <span class="go">Fix this</span></a>` : ''}
         ${ownerPicker()}
         <p class="lede"><span class="date">${fmtLong(d.today)}</span>${summary}</p>
-        <p class="pad small muted">${did} This week: ${plural(w.visits, 'visit')}, ${plural(w.calls, 'call')}, ${plural(w.new_leads, 'new shop')}.</p>
+        <p class="pad small muted">${did} This week: ${plural(w.visits, 'visit')}, ${plural(w.calls, 'call')}, ${plural(w.new_leads, 'new shop')}. <a href="#/reports">Reports</a></p>
         ${team}
         ${nLate ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${nLate}</span></h2>${ledger(d.overdue)}` : ''}
         <h2 class="section-head is-today"><span>Today</span><span class="count">${nToday}</span></h2>
@@ -1468,6 +1468,7 @@
       body: html`
         ${notice ? html`<div class="ok-box pad" role="status">${notice}</div>` : ''}
         <nav class="hub" aria-label="Admin tools">
+          <a href="#/reports">Reports</a>
           <a href="#/activity">Activity log</a>
           <a href="#/deleted">Deleted leads</a>
           <a href="#/backups">Backups</a>
@@ -1666,7 +1667,8 @@
           <div class="detail-actions">
             <a class="btn secondary" href="/api/export/leads.csv${ownerFilter() ? `?owner=${ownerFilter()}` : ''}" download>Download leads (Excel CSV)</a>
             <a class="btn secondary" href="#/backups">Backups</a>
-          </div>` : ''}
+          </div>` : html`<h2 class="section-head"><span>My numbers</span></h2>
+          <div class="detail-actions"><a class="btn secondary" href="#/reports">My report: visits, calls and wins</a></div>`}
         ${u.role === 'admin' ? html`<details class="panel"><summary>Change password</summary><div class="inner">
           <form id="pw" novalidate>
             ${field('Current password', html`<input class="input" type="password" name="current" autocomplete="current-password" required>`)}
@@ -1909,6 +1911,244 @@
   }
 
   // ------------------------------------------------------------------
+  // Reports
+  // ------------------------------------------------------------------
+  const REPORT_RANGES = [['week', 'This week'], ['month', 'This month'], ['last', 'Last month'], ['3m', 'Last 3 months'], ['custom', 'Pick dates']];
+  const monthStartOf = (d) => d.slice(0, 8) + '01';
+  function weekStartOf(d) {
+    const dow = asDate(d).getUTCDay();
+    return addDays(d, dow === 0 ? -6 : 1 - dow);
+  }
+  function reportRange(params) {
+    const t = today();
+    const range = params.get('range') || (params.get('from') ? 'custom' : 'month');
+    if (range === 'week') return { range, from: weekStartOf(t), to: t };
+    if (range === 'last') {
+      const end = addDays(monthStartOf(t), -1);
+      return { range, from: monthStartOf(end), to: end };
+    }
+    if (range === '3m') return { range, from: monthStartOf(addDays(monthStartOf(addDays(monthStartOf(t), -1)), -1)), to: t };
+    if (range === 'custom') return { range, from: params.get('from') || monthStartOf(t), to: params.get('to') || t };
+    return { range: 'month', from: monthStartOf(t), to: t };
+  }
+  const shortDay = (d) => fmt(d, { day: 'numeric', month: 'short' });
+  function rangeWords(from, to) {
+    if (from === to) return fmtLong(from);
+    const sameYear = from.slice(0, 4) === to.slice(0, 4);
+    return `${fmt(from, { day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) })} to ${fmt(to, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+  }
+  // Axis ticks on whole numbers: 0, step, 2×step … up to a round top.
+  function niceScale(max) {
+    if (max <= 0) return { top: 4, step: 1 };
+    const raw = max / 4;
+    const p = 10 ** Math.floor(Math.log10(raw));
+    const step = Math.max(1, [1, 2, 5, 10].map((k) => k * p).find((x) => x >= raw));
+    return { top: Math.ceil(max / step) * step, step };
+  }
+
+  // Visits (bottom) and calls (top) per day, or per week for long ranges.
+  function activityChart(days) {
+    const weekly = days.length > 62;
+    let bars = days.map((d) => ({ date: d.date, visits: d.visits, calls: d.calls }));
+    if (weekly) {
+      const byWeek = new Map();
+      for (const d of days) {
+        const k = weekStartOf(d.date);
+        const w = byWeek.get(k) || { date: k, visits: 0, calls: 0 };
+        w.visits += d.visits;
+        w.calls += d.calls;
+        byWeek.set(k, w);
+      }
+      bars = [...byWeek.values()];
+    }
+    const { top, step } = niceScale(Math.max(...bars.map((b) => b.visits + b.calls)));
+    const ticks = [];
+    for (let v = 0; v <= top; v += step) ticks.push(v);
+    const every = Math.max(1, Math.ceil(bars.length / 5));
+    const pct = (v) => String(Math.round((v / top) * 1000) / 10);
+    const when = (b) => (weekly ? `Week of ${shortDay(b.date)}` : fmtShort(b.date));
+    const says = (b) => `${plural(b.visits, 'visit')}, ${plural(b.calls, 'call')}`;
+    return html`
+      <div class="chart" id="act-chart">
+        <ul class="legend" aria-hidden="true"><li><span class="key k-visit"></span>Visits</li><li><span class="key k-call"></span>Calls</li></ul>
+        <div class="chart-body">
+          <div class="y-axis" aria-hidden="true">${ticks.map((v) => html`<span data-b="${pct(v)}">${v}</span>`)}</div>
+          <div class="plot">
+            <div class="grid" aria-hidden="true">${ticks.map((v) => html`<span data-b="${pct(v)}"></span>`)}</div>
+            <div class="cols">${bars.map((b, i) => html`<button type="button" class="col" data-i="${i}" aria-label="${when(b)}: ${says(b)}">
+              ${b.calls ? html`<span class="bar b-call" data-h="${pct(b.calls)}"></span>` : ''}
+              ${b.visits ? html`<span class="bar b-visit" data-h="${pct(b.visits)}"></span>` : ''}
+            </button>`)}</div>
+            <div class="tip" role="status" hidden></div>
+          </div>
+        </div>
+        <div class="x-axis" aria-hidden="true">${bars.map((b, i) => html`<span>${i % every === 0 ? shortDay(b.date) : ''}</span>`)}</div>
+      </div>
+      <details class="panel table-view"><summary>Show as a table</summary>
+        <div class="table-wrap"><table class="team-table">
+          <thead><tr><th scope="col">${weekly ? 'Week of' : 'Day'}</th><th scope="col">Visits</th><th scope="col">Calls</th></tr></thead>
+          <tbody>${bars.filter((b) => b.visits + b.calls).map((b) => html`<tr><td>${weekly ? shortDay(b.date) : fmtShort(b.date)}</td><td class="num">${b.visits}</td><td class="num">${b.calls}</td></tr>`)}</tbody>
+        </table></div>
+      </details>`;
+  }
+  function bindChart() {
+    const chart = qs('#act-chart');
+    if (!chart) return;
+    // Sizes come from data-* because the page's security policy blocks inline style attributes.
+    qsa('[data-h]', chart).forEach((el) => { el.style.height = `${el.dataset.h}%`; });
+    qsa('[data-b]', chart).forEach((el) => { el.style.bottom = `${el.dataset.b}%`; });
+    const tip = qs('.tip', chart);
+    const plot = qs('.plot', chart);
+    let shown = null;
+    const show = (col) => {
+      qsa('.col.on', chart).forEach((c) => c.classList.remove('on'));
+      col.classList.add('on');
+      shown = col;
+      const [head, rest] = col.getAttribute('aria-label').split(': ');
+      tip.innerHTML = toHtml(html`<strong>${head}</strong><span>${rest}</span>`);
+      tip.hidden = false;
+      const mid = col.offsetLeft + col.offsetWidth / 2;
+      const half = tip.offsetWidth / 2;
+      tip.style.left = `${Math.min(Math.max(mid, half), plot.offsetWidth - half)}px`;
+    };
+    const hide = () => {
+      tip.hidden = true;
+      if (shown) shown.classList.remove('on');
+      shown = null;
+    };
+    qsa('.col', chart).forEach((col) => {
+      col.addEventListener('pointerenter', () => show(col));
+      col.addEventListener('focus', () => show(col));
+      col.addEventListener('blur', hide);
+      col.addEventListener('click', () => (shown === col && !col.matches(':hover') ? hide() : show(col)));
+    });
+    qs('.cols', chart).addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') hide(); });
+  }
+
+  // How far the leads added in the range have got (each counted at every stage it passed).
+  function funnelList(f) {
+    const rows = [['Added', f.added], ...FLOW.slice(1).map((st) => [LABEL.status[st], f.reached[st] || 0])];
+    const share = (n) => (f.added ? Math.round((n / f.added) * 100) : 0);
+    // Bars stop short of full width so the count always fits after them.
+    const w = (n) => String(f.added ? Math.round((n / f.added) * 82 * 10) / 10 : 0);
+    return html`<ul class="funnel">
+      ${rows.map(([label, n], i) => html`<li>
+        <span class="f-label">${label}${i ? html` <span class="muted">${share(n)}%</span>` : ''}</span>
+        <span class="f-track"><span class="f-fill" data-w="${w(n)}"></span><span class="f-n">${n}</span></span>
+      </li>`)}
+      <li class="f-lost">
+        <span class="f-label">${LABEL.status.not_interested} <span class="muted">${share(f.not_interested)}%</span></span>
+        <span class="f-track"><span class="f-fill" data-w="${w(f.not_interested)}"></span><span class="f-n">${f.not_interested}</span></span>
+      </li>
+    </ul>`;
+  }
+
+  async function viewReports(params) {
+    const token = state.navToken;
+    const admin = isAdmin();
+    const title = admin ? 'Reports' : 'My report';
+    const tab = admin ? 'team' : 'me';
+    loading(title, tab);
+    const r0 = reportRange(params);
+    const q = new URLSearchParams({ from: r0.from, to: r0.to });
+    if (ownerFilter()) q.set('owner', ownerFilter());
+    const r = await api('GET', `/reports?${q}`);
+    if (token !== state.navToken) return;
+
+    const t = r.totals;
+    const open = r.pipeline.quotation_sent.value + r.pipeline.closing.value;
+    const openN = r.pipeline.quotation_sent.n + r.pipeline.closing.n;
+    const active = r.days.filter((d) => d.visits + d.calls).length;
+    const team = admin && !r.owner;
+    const who = !admin ? 'You' : r.owner ? r.owner.name : 'The team';
+    const csv = `/api/reports/people.csv?${q}`;
+
+    shell({
+      title,
+      tab,
+      back: admin ? '/team' : '/me',
+      body: html`
+        ${ownerPicker()}
+        <form class="filters pad" id="range-form">
+          ${seg('range', REPORT_RANGES, r0.range)}
+          ${r0.range === 'custom' ? html`<div class="date-pair">
+            <label>From <input class="input" type="date" name="from" value="${r.from}" max="${r.today}"></label>
+            <label>To <input class="input" type="date" name="to" value="${r.to}" max="${r.today}"></label>
+          </div>` : ''}
+        </form>
+        <p class="lede"><span class="date">${rangeWords(r.from, r.to)}</span>
+          ${who} logged <strong>${plural(t.visits, 'visit')}</strong> and <strong>${plural(t.calls, 'call')}</strong>${t.visits + t.calls ? html` on ${plural(active, 'day')}` : ''}, and added <strong>${plural(t.new_leads, 'new lead')}</strong>.</p>
+        <ul class="tiles">
+          <li><span class="n">${t.visits}</span><span class="l">Visits</span></li>
+          <li><span class="n">${t.calls}</span><span class="l">Calls</span></li>
+          <li><span class="n">${t.new_leads}</span><span class="l">New leads</span></li>
+          <li class="t-won"><span class="n">${t.won}</span><span class="l">Won${t.won_value ? html` <span class="v">${rupeesShort(t.won_value)}</span>` : ''}</span></li>
+          <li class="t-open"><span class="n">${rupeesShort(open)}</span><span class="l">Open quotations today, ${plural(openN, 'lead')}</span></li>
+        </ul>
+
+        <h2 class="section-head"><span>Visits and calls per ${r.days.length > 62 ? 'week' : 'day'}</span></h2>
+        ${t.visits + t.calls ? activityChart(r.days) : html`<p class="empty">No visits or calls logged in these dates.</p>`}
+
+        ${team && r.people.length ? html`
+          <h2 class="section-head"><span>By salesperson</span><a href="${csv}" download>Download (Excel CSV)</a></h2>
+          <div class="table-wrap"><table class="team-table report-table">
+            <thead><tr><th scope="col">Name</th><th scope="col">Visits</th><th scope="col">Calls</th><th scope="col" title="Days with at least one visit or call">Days</th><th scope="col" title="Visits per day worked">Per day</th><th scope="col">New</th><th scope="col">Quotes</th><th scope="col">Won</th><th scope="col">Won ₹</th><th scope="col">Open ₹</th></tr></thead>
+            <tbody>${r.people.map((p) => html`<tr>
+              <td><button class="linkish" data-owner="${p.id}">${p.name}</button>${p.active ? '' : html` <span class="muted small">(left)</span>`}</td>
+              <td class="num">${p.visits}</td><td class="num">${p.calls}</td><td class="num">${p.days_active}</td>
+              <td class="num">${p.days_active ? oneDp(p.visits / p.days_active) : '–'}</td>
+              <td class="num">${p.new_leads}</td><td class="num">${p.moved.quotation_sent}</td><td class="num">${p.won}</td>
+              <td class="num">${p.won_value ? rupeesShort(p.won_value) : '–'}</td><td class="num">${p.open_value ? rupeesShort(p.open_value) : '–'}</td>
+            </tr>`)}</tbody>
+          </table></div>
+          <p class="pad small muted">Tap a name to see only their numbers. "Days" counts days with at least one visit or call; "Per day" is visits on those days.</p>` : ''}
+
+        <h2 class="section-head"><span>Stage moves</span><a href="#/leads">All leads</a></h2>
+        <p class="pad small muted">${movesLine(t.moved, 'in these dates')}</p>
+
+        <h2 class="section-head"><span>Leads added in these dates: how far they got</span></h2>
+        ${r.funnel.added ? html`${funnelList(r.funnel)}
+          <p class="pad small muted">A lead that reached Closing also counts under Interested and Quotation sent. Recent leads have had less time to move, so compare whole months.</p>`
+          : html`<p class="empty">No leads were added in these dates.</p>`}
+
+        <h2 class="section-head"><span>Open quotations today</span><a href="#/leads?status=quotation_sent">See leads</a></h2>
+        <ul class="reasons">
+          <li><span>${LABEL.status.quotation_sent} <span class="muted small">${plural(r.pipeline.quotation_sent.n, 'lead')}</span></span><span class="count money">${rupees(r.pipeline.quotation_sent.value)}</span></li>
+          <li><span>${LABEL.status.closing} <span class="muted small">${plural(r.pipeline.closing.n, 'lead')}</span></span><span class="count money">${rupees(r.pipeline.closing.value)}</span></li>
+        </ul>
+
+        ${r.lost_reasons.length ? html`
+          <h2 class="section-head"><span>Why they said no</span><a href="#/leads?status=not_interested">See leads</a></h2>
+          <ul class="reasons">${r.lost_reasons.map((x) => html`<li><span>${x.reason}</span><span class="count">${x.n}</span></li>`)}</ul>` : ''}
+
+        <p class="pad small muted">Visits, calls and new leads count for whoever logged them. Stage moves, wins and money count for the lead's salesperson. Open quotations are as of today, whatever dates you pick.</p>`,
+    });
+
+    bindChart();
+    qsa('.funnel [data-w]').forEach((el) => { el.style.width = `${el.dataset.w}%`; });
+    const form = qs('#range-form');
+    form.addEventListener('change', (e) => {
+      const d = new FormData(form);
+      const p = new URLSearchParams();
+      const range = d.get('range');
+      if (range === 'custom') {
+        p.set('from', d.get('from') || r.from);
+        p.set('to', d.get('to') || r.to);
+      } else if (range !== 'month') p.set('range', range);
+      if (e.target.name === 'range' && range === 'custom') {
+        p.set('from', r.from);
+        p.set('to', r.to);
+      }
+      go(`/reports${p.toString() ? `?${p}` : ''}`, { replace: true });
+    });
+    bindOwnerPicker(() => viewReports(params));
+    on('[data-owner]', 'click', (e) => {
+      localStorage.setItem('rite.owner', e.currentTarget.dataset.owner);
+      viewReports(params);
+    });
+  }
+
+  // ------------------------------------------------------------------
   // Router
   // ------------------------------------------------------------------
   const routes = [
@@ -1924,6 +2164,7 @@
     [/^\/activity$/, viewActivity, 'Activity log', 'team'],
     [/^\/deleted$/, viewDeleted, 'Deleted leads', 'team'],
     [/^\/backups$/, viewBackups, 'Backups', 'team'],
+    [/^\/reports$/, viewReports, 'Reports', 'team'],
   ];
 
   async function route() {
