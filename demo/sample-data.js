@@ -19,7 +19,7 @@
       area: 'Powai', sub_area: 'Hiranandani Gardens', address: 'Shop 4, Glen Croft building',
       owner: ['Arjun Mehta', '9820011101'], manager: ['Sameer Khan', '9820011102'],
       visits: [
-        { ago: -6, kind: 'visit', met: 'manager', said: 'Manager likes the idea. Owner decides, comes in on weekdays after 6 pm.', status: 'new' },
+        { ago: -6, kind: 'visit', met: 'manager', said: 'Manager likes the idea. Owner decides, comes in on weekdays after 6 pm.', status: 'visited' },
         { ago: -2, kind: 'visit', met: 'owner', said: 'Owner saw the billing demo. Wants one price for all 3 outlets. Asked us to send it this evening.', status: 'interested',
           next: { in: 0, time: '18:30', type: 'call', note: 'Send quotation' } },
       ],
@@ -29,7 +29,7 @@
       area: 'Powai', sub_area: 'Chandivali Farm Road', business: '02228470011',
       manager: ['Rohan D’Souza', null],
       visits: [
-        { ago: -1, kind: 'visit', met: 'manager', said: 'Manager would not give his number. Owner comes on Saturdays only. Left a brochure.', status: 'new',
+        { ago: -1, kind: 'visit', met: 'manager', said: 'Manager would not give his number. Owner comes on Saturdays only. Left a brochure.', status: 'visited',
           next: { in: 1, type: 'visit', note: 'Meet the owner' } },
       ],
     },
@@ -37,9 +37,10 @@
       by: 'ravi', name: 'Lakeview Residency', type: 'Hotel', outlets: 1,
       area: 'Powai', sub_area: 'Saki Vihar Road', owner: ['Vikram Shetty', '9820011103'],
       visits: [
-        { ago: -8, kind: 'visit', met: 'owner', said: 'Running 40 rooms on Excel. Interested in front desk and billing together.', status: 'interested' },
-        { ago: -3, kind: 'call', met: 'owner', said: 'Sent the quotation on WhatsApp. He will discuss with his partner.', status: 'quotation_sent', amount: 85000,
-          next: { in: 3, type: 'call', note: 'Closing' } },
+        { ago: -21, kind: 'visit', met: 'owner', said: 'Running 40 rooms on Excel. Interested in front desk and billing together.', status: 'interested' },
+        { ago: -17, kind: 'call', met: 'owner', said: 'Sent the quotation on WhatsApp. He will discuss with his partner.', status: 'quotation_sent', amount: 85000 },
+        { ago: -3, kind: 'call', met: 'owner', said: 'Partner still abroad. Asked us to call again on Monday.',
+          next: { in: 3, type: 'call', note: 'Close the deal' } },
       ],
     },
     {
@@ -71,8 +72,9 @@
       area: 'Thane', sub_area: 'Majiwada', owner: ['Imran Shaikh', '9820011107'],
       visits: [
         { ago: -10, kind: 'visit', met: 'owner', said: 'Big chain, 6 outlets. Unhappy with current software support.', status: 'interested' },
-        { ago: -7, kind: 'call', met: 'owner', said: 'Quotation sent for 6 outlets with a central kitchen.', status: 'quotation_sent', amount: 340000,
-          next: { in: -1, type: 'call', note: 'Closing' } },
+        { ago: -7, kind: 'call', met: 'owner', said: 'Quotation sent for 6 outlets with a central kitchen.', status: 'quotation_sent', amount: 340000 },
+        { ago: -2, kind: 'visit', met: 'owner', said: 'Agreed on the plan. Wants 10% off for 6 outlets. Final word after he talks to his brother.', status: 'closing', amount: 306000,
+          next: { in: -1, type: 'call', note: 'Close the deal' } },
       ],
     },
     {
@@ -87,7 +89,7 @@
       by: 'ravi', name: 'Fresh Bake Cafe', type: 'Cafe', outlets: 1,
       area: 'Mulund', sub_area: 'Mulund West station road', manager: ['Anita Rao', '9820011109'],
       visits: [
-        { ago: 0, kind: 'visit', met: 'manager', said: 'Small cafe, price sensitive. Call next week after salary day.', status: 'new',
+        { ago: 0, kind: 'visit', met: 'manager', said: 'Small cafe, price sensitive. Call next week after salary day.', status: 'visited',
           next: { in: 7, type: 'call' } },
       ],
     },
@@ -96,7 +98,7 @@
       area: 'Mulund', sub_area: 'Panch Rasta', owner: ['Meera Iyer', '9820011110'],
       visits: [
         { ago: -20, kind: 'visit', met: 'owner', said: 'Signed up.', status: 'converted', amount: 38000 },
-        { ago: -14, kind: 'visit', met: 'owner', said: 'Setup done, staff trained.', status: 'setup_done' },
+        { ago: -14, kind: 'visit', met: 'owner', said: 'Setup done, staff trained.', status: 'onboarded' },
       ],
     },
     {
@@ -119,7 +121,7 @@
       by: 'priya', name: 'Peak Fitness Studio', type: 'Gym', outlets: 1,
       area: 'Baner', sub_area: 'Baner Road', manager: ['Sneha Kulkarni', '9833011112'],
       visits: [
-        { ago: -1, kind: 'visit', met: 'manager', said: 'Owner back from Goa tomorrow. Manager will set a meeting.', status: 'new',
+        { ago: -1, kind: 'visit', met: 'manager', said: 'Owner back from Goa tomorrow. Manager will set a meeting.', status: 'visited',
           next: { in: 1, type: 'visit', note: 'Meet the owner' } },
       ],
     },
@@ -127,8 +129,9 @@
       by: 'priya', name: 'Green Bean Cafe', type: 'Cafe', outlets: 5,
       area: 'Koregaon Park', sub_area: 'Lane 6', owner: ['Farhan Khan', '9833011113'],
       visits: [
-        { ago: -4, kind: 'visit', met: 'owner', said: 'Quotation shared for 5 outlets. Comparing with one more vendor.', status: 'quotation_sent', amount: 210000,
-          next: { in: 3, type: 'visit', note: 'Closing' } },
+        { ago: -9, kind: 'visit', met: 'owner', said: 'Quotation shared for 5 outlets. Comparing with one more vendor.', status: 'quotation_sent', amount: 210000 },
+        { ago: -1, kind: 'call', met: 'owner', said: 'Down to us and one other vendor. Wants one month of free support to sign.', status: 'closing',
+          next: { in: 3, type: 'visit', note: 'Close the deal' } },
       ],
     },
     {
@@ -143,7 +146,7 @@
       by: 'priya', name: 'Bodhi Spa', type: 'Spa', outlets: 1,
       area: 'Koregaon Park', sub_area: 'North Main Road', business: '02026150099', staff: ['Reception', null],
       visits: [
-        { ago: -5, kind: 'call', met: 'staff', said: 'Reception asked us to call the manager on Monday.', status: 'new',
+        { ago: -5, kind: 'call', met: 'staff', said: 'Reception asked us to call the manager on Monday.', status: 'visited',
           next: { in: -1, type: 'call' } },
       ],
     },

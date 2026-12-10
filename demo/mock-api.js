@@ -89,7 +89,12 @@
     return p;
   }
 
-  const STATUSES = ['new', 'interested', 'quotation_sent', 'converted', 'setup_done', 'not_interested'];
+  const STATUSES = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
+  const LABELS = {
+    visited: 'Visited', interested: 'Interested', quotation_sent: 'Quotation sent', closing: 'Closing',
+    converted: 'Converted', onboarded: 'Onboarded', not_interested: 'Not interested',
+  };
+  const DONE = ['onboarded', 'not_interested'];
   const MET = ['owner', 'manager', 'staff', 'other'];
   const TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
   const PHONES = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
@@ -123,12 +128,13 @@
   function blankLead(v) {
     const now = nowIso();
     return {
-      id: ++db.n.l, owner_id: null, business_name: null, business_type: null, outlets: null, status: 'new', city: null,
+      id: ++db.n.l, owner_id: null, business_name: null, business_type: null, outlets: null, status: 'visited', city: null,
       area: null, sub_area: null, address: null, latitude: null, longitude: null, owner_name: null, owner_mobile: null,
       manager_name: null, manager_mobile: null, staff_name: null, staff_mobile: null, business_mobile: null,
       next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null,
-      quote_amount: null, lost_reason: null, last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
+      quote_amount: null, lost_reason: null, stage_since: null, last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
       ...v,
+      stage_since: v.stage_since || v.created_date || today(),
     };
   }
   (function seed() {
@@ -152,23 +158,32 @@
       const first = s.visits[0];
       const last = s.visits[s.visits.length - 1];
       const pair = (k) => (s[k] ? { [`${k}_name`]: s[k][0], [`${k}_mobile`]: s[k][1] } : {});
+      // Walk the visits to find each one's previous stage and when the current stage began.
+      let cur = first.status;
+      let since = first.ago;
+      const from = s.visits.map((v) => {
+        const f = cur;
+        if (v.status && v.status !== cur) { cur = v.status; since = v.ago; }
+        return f;
+      });
       const l = blankLead({
-        owner_id: owner, business_name: s.name, business_type: s.type, outlets: s.outlets || null, status: last.status,
+        owner_id: owner, business_name: s.name, business_type: s.type, outlets: s.outlets || null, status: cur,
         city: cityOf[s.by], area: s.area, sub_area: s.sub_area, address: s.address || null,
         ...pair('owner'), ...pair('manager'), ...pair('staff'), business_mobile: s.business || null,
         ...fu(last), last_contact_date: addDays(t, last.ago), created_by: owner, created_date: addDays(t, first.ago),
         quote_amount: s.visits.reduce((a, v) => v.amount || a, null),
-        lost_reason: last.status === 'not_interested' ? last.reason || null : null,
+        lost_reason: cur === 'not_interested' ? last.reason || null : null,
+        stage_since: addDays(t, since),
       });
       db.leads.push(l);
-      for (const v of s.visits) {
+      s.visits.forEach((v, i) => {
         db.acts.push({
           id: ++db.n.a, lead_id: l.id, user_id: owner, kind: v.kind, date: addDays(t, v.ago), met_with: v.met,
-          met_name: s[v.met] ? s[v.met][0] : null, comment: v.said, status_after: v.status, ...fu(v),
+          met_name: s[v.met] ? s[v.met][0] : null, comment: v.said, status_after: v.status || null, status_from: from[i], ...fu(v),
           quote_amount: v.amount || null, lost_reason: v.reason || null,
           latitude: null, longitude: null, created_at: nowIso(),
         });
-      }
+      });
     }
   })();
 
@@ -255,7 +270,7 @@
       return n;
     });
     set('status', (v) => {
-      const s = v ? String(v) : 'new';
+      const s = v ? String(v) : 'visited';
       if (!STATUSES.includes(s)) throw new E(400, 'Unknown status.');
       return s;
     });
@@ -304,7 +319,8 @@
     };
   }
   function record(l, userId, a) {
-    db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), quote_amount: null, lost_reason: null, ...a });
+    db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), quote_amount: null, lost_reason: null, ...a, status_from: l.status });
+    if (a.status_after && a.status_after !== l.status) l.stage_since = a.date;
     if (a.quote_amount) l.quote_amount = a.quote_amount;
     if (a.status_after === 'not_interested') l.lost_reason = a.lost_reason || l.lost_reason;
     else if (a.status_after) l.lost_reason = null;
@@ -331,7 +347,7 @@
     const block = (from) => ({ visits: count('visit', from), calls: count('call', from), new_leads: fresh(from) });
     return { today: block(t), week: block(weekStart(t)), month: block(t.slice(0, 8) + '01') };
   }
-  const won = (l) => l.status === 'converted' || l.status === 'setup_done';
+  const won = (l) => l.status === 'converted' || l.status === 'onboarded';
 
   // ---------- routes ----------
   const routes = [];
@@ -402,9 +418,6 @@
         (digits.length >= 4 && PHONES.some((k) => (l[k] || '').includes(digits)))
       );
     }
-    const st = q.get('status');
-    if (STATUSES.includes(st)) rows = rows.filter((l) => l.status === st);
-    else if (st === 'open') rows = rows.filter((l) => !['setup_done', 'not_interested'].includes(l.status));
     if (q.get('city')) rows = rows.filter((l) => same(l.city, q.get('city')));
     if (q.get('area')) rows = rows.filter((l) => same(l.area, q.get('area')));
     if (q.get('type')) rows = rows.filter((l) => same(l.business_type, q.get('type')));
@@ -415,18 +428,24 @@
     if (due === 'tomorrow') rows = rows.filter((l) => fd(l) === addDays(t, 1));
     if (due === 'week') rows = rows.filter((l) => fd(l) && fd(l) >= t && fd(l) <= addDays(t, 6));
     if (due === 'none') rows = rows.filter((l) => !fd(l));
+    // Counts for the stage tabs follow every filter except the stage itself.
+    const stageCounts = Object.fromEntries(STATUSES.map((x) => [x, rows.filter((l) => l.status === x).length]));
+    const st = q.get('status');
+    if (STATUSES.includes(st)) rows = rows.filter((l) => l.status === st);
+    else if (st === 'open') rows = rows.filter((l) => !DONE.includes(l.status));
     const sorts = {
       recent: (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : b.id - a.id),
       followup: (a, b) => (!fd(a) && !fd(b) ? a.business_name.localeCompare(b.business_name) : !fd(a) ? 1 : !fd(b) ? -1 : fuSort(a, b)),
       outlets: (a, b) => (a.outlets == null) - (b.outlets == null) || (b.outlets || 0) - (a.outlets || 0) || a.business_name.localeCompare(b.business_name),
       amount: (a, b) => (a.quote_amount == null) - (b.quote_amount == null) || (b.quote_amount || 0) - (a.quote_amount || 0) || a.business_name.localeCompare(b.business_name),
       name: (a, b) => a.business_name.localeCompare(b.business_name),
+      stuck: (a, b) => (a.stage_since === b.stage_since ? a.business_name.localeCompare(b.business_name) : a.stage_since < b.stage_since ? -1 : 1),
       created: (a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id),
     };
     rows = [...rows].sort(sorts[q.get('sort')] || sorts.recent);
     const limit = Math.min(Math.max(Number(q.get('limit')) || 50, 1), 200);
     const offset = Math.max(Number(q.get('offset')) || 0, 0);
-    return { total: rows.length, leads: rows.slice(offset, offset + limit).map(out), today: t };
+    return { total: rows.length, leads: rows.slice(offset, offset + limit).map(out), today: t, stage_counts: stageCounts };
   });
 
   route('GET', /^\/leads\/duplicates$/, (q) => {
@@ -471,7 +490,9 @@
     if (u.role !== 'admin' && u.city) delete c.city;
     if (c.area && c.city === undefined) c.city = l.city;
     snapPlace(c);
-    const st = c.status || l.status;
+    if (c.status === l.status) delete c.status;
+    if (c.status) throw new E(400, 'Use "Move stage" to change the stage, so the reason is kept in history.');
+    const st = l.status;
     checkStage(st, { ...l, ...c });
     if (st !== 'not_interested') c.lost_reason = null;
     onePhone({ ...l, ...c });
@@ -491,6 +512,25 @@
     const a = parseAct(b, today());
     checkStage(a.status_after, a, l);
     record(l, u.id, a);
+    return { lead: out(l), interactions: history(l) };
+  });
+  route('POST', /^\/leads\/(\d+)\/stage$/, (q, b, id) => {
+    const u = me();
+    const l = getLead(id);
+    const status = b.status;
+    if (!STATUSES.includes(status)) throw new E(400, 'Unknown status.');
+    if (status === l.status) throw new E(400, `It is already in ${LABELS[status]}.`);
+    const comment = str(b.comment, 2000);
+    if (!comment) throw new E(400, 'Add a short note on why it is moving.');
+    const extra = { quote_amount: amount(b.quote_amount), lost_reason: status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null };
+    checkStage(status, extra, l);
+    const done = DONE.includes(status);
+    record(l, u.id, {
+      kind: 'note', date: today(), met_with: null, met_name: null, comment, status_after: status, ...extra,
+      next_followup_date: done ? null : l.next_followup_date, next_followup_time: done ? null : l.next_followup_time,
+      next_followup_type: done ? null : l.next_followup_type, next_followup_note: done ? null : l.next_followup_note,
+      latitude: null, longitude: null,
+    });
     return { lead: out(l), interactions: history(l) };
   });
   route('POST', /^\/leads\/(\d+)\/followup$/, (q, b, id) => {
@@ -527,11 +567,18 @@
       reasonCount.set(r.toLowerCase(), e);
     }
     const lostReasons = [...reasonCount.values()].sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason));
+    const ids = new Set(leads.map((l) => l.id));
+    const wk0 = weekStart(t);
+    const movesWeek = Object.fromEntries(STATUSES.map((x) => [x, 0]));
+    for (const a of db.acts) {
+      if (ids.has(a.lead_id) && a.date >= wk0 && a.date <= t && a.status_from && a.status_after && a.status_after !== a.status_from) movesWeek[a.status_after]++;
+    }
     const o = {
       today: t,
       tomorrow: tom,
       pipeline,
       pipeline_value: pipelineValue,
+      moves_week: movesWeek,
       lost_reasons: lostReasons,
       overdue: list((d) => d < t),
       due_today: list((d) => d === t),

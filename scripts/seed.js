@@ -36,15 +36,15 @@ async function main() {
   const t = U.today();
   const insLead = db.prepare(`INSERT INTO leads (owner_id, business_name, business_type, outlets, status, city, area, sub_area,
     address, owner_name, owner_mobile, manager_name, manager_mobile, staff_name, staff_mobile, business_mobile,
-    quote_amount, lost_reason, next_followup_date, next_followup_time, next_followup_type, next_followup_note, last_contact_date,
+    quote_amount, lost_reason, stage_since, next_followup_date, next_followup_time, next_followup_type, next_followup_note, last_contact_date,
     created_by, created_date, created_at, updated_at)
     VALUES (@owner_id, @business_name, @business_type, @outlets, @status, @city, @area, @sub_area,
     @address, @owner_name, @owner_mobile, @manager_name, @manager_mobile, @staff_name, @staff_mobile, @business_mobile,
-    @quote_amount, @lost_reason, @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @last_contact_date,
+    @quote_amount, @lost_reason, @stage_since, @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @last_contact_date,
     @owner_id, @created_date, @now, @now)`);
-  const insInt = db.prepare(`INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after,
+  const insInt = db.prepare(`INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after, status_from,
     next_followup_date, next_followup_time, next_followup_type, next_followup_note, quote_amount, lost_reason, created_at)
-    VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after,
+    VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after, @status_from,
     @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @quote_amount, @lost_reason, @now)`);
 
   const fu = (v) => ({
@@ -59,12 +59,23 @@ async function main() {
       const owner = ids[s.by];
       const first = s.visits[0];
       const last = s.visits[s.visits.length - 1];
+      // Walk the visits to find each one's previous stage and when the current stage began.
+      let cur = first.status;
+      let since = first.ago;
+      const from = s.visits.map((v) => {
+        const f = cur;
+        if (v.status && v.status !== cur) {
+          cur = v.status;
+          since = v.ago;
+        }
+        return f;
+      });
       const leadId = insLead.run({
         owner_id: owner,
         business_name: s.name,
         business_type: s.type,
         outlets: s.outlets || null,
-        status: last.status,
+        status: cur,
         city: cityOf[s.by],
         area: s.area,
         sub_area: s.sub_area,
@@ -77,13 +88,14 @@ async function main() {
         staff_mobile: s.staff ? s.staff[1] : null,
         business_mobile: s.business || null,
         quote_amount: s.visits.reduce((a, v) => v.amount || a, null),
-        lost_reason: last.status === 'not_interested' ? last.reason || null : null,
+        lost_reason: cur === 'not_interested' ? last.reason || null : null,
+        stage_since: U.addDays(t, since),
         ...fu(last),
         last_contact_date: U.addDays(t, last.ago),
         created_date: U.addDays(t, first.ago),
         now,
       }).lastInsertRowid;
-      for (const v of s.visits) {
+      s.visits.forEach((v, i) => {
         insInt.run({
           lead_id: leadId,
           user_id: owner,
@@ -92,13 +104,14 @@ async function main() {
           met_with: v.met,
           met_name: s[v.met] ? s[v.met][0] : null,
           comment: v.said,
-          status_after: v.status,
+          status_after: v.status || null,
+          status_from: from[i],
           quote_amount: v.amount || null,
           lost_reason: v.reason || null,
           ...fu(v),
           now,
         });
-      }
+      });
     }
   })();
   console.log(`Demo data added to ${file}.`);

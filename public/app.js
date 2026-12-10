@@ -126,25 +126,39 @@
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + 's'}`;
 
   // Pipeline stages in order. "Converted" = deal closed, setup still to do.
-  const STAGES = ['new', 'interested', 'quotation_sent', 'converted', 'setup_done', 'not_interested'];
+  const STAGES = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
+  // The main path, shown as a progress bar on each lead. "Not interested" sits outside it.
+  const FLOW = STAGES.slice(0, 6);
   const LABEL = {
     kind: { visit: 'Visit', call: 'Call', note: 'Note' },
     met: { owner: 'Owner', manager: 'Manager', staff: 'Staff', other: 'Someone else' },
     status: {
-      new: 'New',
+      visited: 'Visited',
       interested: 'Interested',
       quotation_sent: 'Quotation sent',
+      closing: 'Closing',
       converted: 'Converted',
-      setup_done: 'Setup done',
+      onboarded: 'Onboarded',
       not_interested: 'Not interested',
     },
   };
   const MET_OPTIONS = [['owner', 'Owner'], ['manager', 'Manager'], ['staff', 'Staff']];
-  const NEXT_STEPS = ['Send quotation', 'Give demo', 'Meet the owner', 'Closing', 'Setup', 'Collect payment'];
+  const NEXT_STEPS = ['Send quotation', 'Give demo', 'Meet the owner', 'Close the deal', 'Setup', 'Collect payment'];
   // Stages where no further follow-up is expected.
-  const DONE = ['setup_done', 'not_interested'];
+  const DONE = ['onboarded', 'not_interested'];
   // Stages where the quotation amount matters (and is shown).
-  const PRICED = ['quotation_sent', 'converted', 'setup_done'];
+  const PRICED = ['quotation_sent', 'closing', 'converted', 'onboarded'];
+  // A lead sitting this long in an open stage is flagged as stuck.
+  const STUCK_DAYS = 14;
+  function stageAge(l) {
+    if (!l.stage_since) return null;
+    const n = Math.max(0, daysBetween(l.stage_since, today()));
+    return { n, text: n === 0 ? 'since today' : `for ${plural(n, 'day')}`, stuck: !DONE.includes(l.status) && n >= STUCK_DAYS };
+  }
+  function badge(l, { age = true } = {}) {
+    const a = age ? stageAge(l) : null;
+    return html`<span class="pill s-${l.status}">${LABEL.status[l.status]}</span>${a ? html`<span class="age ${a.stuck ? 'is-stuck' : ''}" title="Days in this stage">${a.text}</span>` : ''}`;
+  }
   const rupees = (n) => '₹' + Number(n).toLocaleString('en-IN');
   const oneDp = (x) => String(Math.round(x * 10) / 10);
   // Short form for tight spaces: ₹45k, ₹4.5 L, ₹1.2 Cr.
@@ -342,13 +356,14 @@
     const pc = primaryContact(l);
     const sub = l.next_followup_note || l.last_comment || '';
     const price = l.quote_amount && PRICED.includes(l.status) ? rupeesShort(l.quote_amount) : null;
-    const meta = [place(l), outletsText(l), price, isAdmin() ? l.salesperson : null].filter(Boolean).join(' – ');
+    const meta = [place(l), outletsText(l), isAdmin() ? l.salesperson : null].filter(Boolean).join(' – ');
     return html`<li class="ledger-row ${showStamp ? dueClass(l.next_followup_date) : 'no-stamp'}">
       ${showStamp ? stamp(l.next_followup_date, l.next_followup_type, false, l.next_followup_time) : ''}
       <a class="ledger-main" href="#/leads/${l.id}">
         <span class="ledger-title">${l.business_name}</span>
         ${sub ? html`<span class="ledger-sub">${sub}</span>` : ''}
-        <span class="ledger-meta">${meta || (l.business_type || '')}${l.status !== 'new' && !showStamp ? ` – ${LABEL.status[l.status]}` : ''}</span>
+        <span class="ledger-tags">${badge(l)}${price ? html`<span class="price">${price}</span>` : ''}</span>
+        <span class="ledger-meta">${meta || (l.business_type || '')}</span>
       </a>
       ${pc ? html`<a class="call-btn" href="${telHref(pc.phone)}" aria-label="Call ${pc.name}">${I.phone()}</a>` : html`<span></span>`}
     </li>`;
@@ -466,6 +481,12 @@
   }
 
   // Next follow-up picker shared by "new lead", "log visit" and "change date".
+  function movesLine(m) {
+    if (!m) return '';
+    const parts = STAGES.filter((st) => st !== 'visited' && m[st]).map((st) => `${m[st]} to ${LABEL.status[st]}`);
+    return parts.length ? `Moved this week: ${parts.join(', ')}.` : 'No leads have moved stage this week yet.';
+  }
+
   // Extra details a stage needs: the price once a quotation is out, the reason when they say no.
   function stageExtras(l = {}) {
     const reasons = state.meta.lost_reasons || [];
@@ -713,6 +734,7 @@
         ${nTom ? ledger(d.due_tomorrow) : html`<p class="empty">Nothing planned for tomorrow yet.</p>`}
         ${later}
         <h2 class="section-head"><span>Pipeline</span><a href="#/leads">All leads</a></h2>
+        <p class="pad small muted">${movesLine(d.moves_week)}</p>
         <ul class="pipe">${STAGES.map((st) => {
           const v = PRICED.includes(st) && d.pipeline_value ? d.pipeline_value[st] : 0;
           return html`<li><a class="pipe-step s-${st}" href="#/leads?status=${st}"><span class="n">${d.pipeline[st] || 0}</span><span class="l">${LABEL.status[st]}</span>${v ? html`<span class="v">${rupeesShort(v)}</span>` : ''}</a></li>`;
@@ -761,10 +783,6 @@
         ${ownerPicker()}
         <form class="toolbar" id="filters" role="search">
           <label class="search"><span class="sr-only">Search</span><input class="input" type="search" name="q" value="${f.q}" placeholder="Search shop, person, area or number" autocomplete="off"></label>
-          <label><span class="sr-only">Status</span><select class="input" name="status">
-            ${opt('', 'Status', f.status)}${opt('open', 'Open', f.status)}
-            ${Object.entries(LABEL.status).map(([v, l]) => opt(v, l, f.status))}
-          </select></label>
           ${isAdmin() ? html`<label><span class="sr-only">City</span><select class="input" name="city">
             ${opt('', 'All cities', f.city)}${(state.meta.cities || []).map((c) => opt(c, c, f.city))}
           </select></label>` : ''}
@@ -772,9 +790,12 @@
             ${opt('', 'All areas', f.area)}${[...new Set((state.meta.areas || []).map((a) => a.area))].sort().map((a) => opt(a, a, f.area))}
           </select></label>
           <label><span class="sr-only">Sort</span><select class="input" name="sort">
-            ${opt('recent', 'Recent', f.sort)}${opt('followup', 'By follow-up', f.sort)}${opt('outlets', 'Most outlets', f.sort)}${opt('amount', 'Highest quotation', f.sort)}${opt('name', 'A–Z', f.sort)}${opt('created', 'Newest', f.sort)}
+            ${opt('recent', 'Recent', f.sort)}${opt('followup', 'By follow-up', f.sort)}${opt('outlets', 'Most outlets', f.sort)}${opt('amount', 'Highest quotation', f.sort)}${opt('stuck', 'Longest in stage', f.sort)}${opt('name', 'A–Z', f.sort)}${opt('created', 'Newest', f.sort)}
           </select></label>
         </form>
+        <div class="stage-tabs" role="group" aria-label="Stage">
+          ${[['', 'All'], ...STAGES.map((st) => [st, LABEL.status[st]])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
+        </div>
         <div class="chips" role="group" aria-label="Follow-up">
           ${dueChips.map(([v, l]) => html`<button type="button" class="chip" data-due="${v}" aria-pressed="${f.due === v}">${l}</button>`)}
         </div>
@@ -787,6 +808,9 @@
       const data = await api('GET', `/leads?${query()}&limit=${limit}`);
       if (my !== seq || token !== state.navToken) return;
       const box = qs('#leads-results');
+      const counts = data.stage_counts || {};
+      const all = Object.values(counts).reduce((a, n) => a + n, 0);
+      qsa('[data-count]').forEach((el) => { el.textContent = el.dataset.count ? counts[el.dataset.count] || 0 : all; });
       const filtered = f.q || f.status || f.city || f.area || f.due;
       box.innerHTML = toHtml(html`
         <p class="pad small muted">${plural(data.total, 'lead')}</p>
@@ -824,7 +848,14 @@
       form.elements.q.blur();
       apply();
     });
-    ['status', 'city', 'area', 'sort'].forEach((n) => form.elements[n] && form.elements[n].addEventListener('change', (e) => { f[n] = e.target.value; apply(); }));
+    ['city', 'area', 'sort'].forEach((n) => form.elements[n] && form.elements[n].addEventListener('change', (e) => { f[n] = e.target.value; apply(); }));
+    on('[data-stage]', 'click', (e) => {
+      f.status = e.currentTarget.dataset.stage;
+      qsa('[data-stage]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.stage === f.status)));
+      apply();
+    });
+    const active = qs('.stage-tab[aria-pressed="true"]');
+    if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest', inline: 'center' });
     on('[data-due]', 'click', (e) => {
       f.due = e.currentTarget.dataset.due;
       qsa('[data-due]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.due === f.due)));
@@ -857,10 +888,28 @@
           ${l.next_followup_note ? html`<div>${l.next_followup_note}</div>` : ''}</div>`
       : html`${stamp(null, null, true)}<div class="what"><strong>No follow-up planned</strong><span class="muted">Log a visit or call to plan the next one.</span></div>`;
 
+    // Old history has no "from" stage; show those as a plain "marked" badge.
+    const moved = (i) => i.status_after && i.status_after !== i.status_from;
+    const age = stageAge(l);
+    const nextStage = FLOW.includes(l.status) ? FLOW[FLOW.indexOf(l.status) + 1] : null;
+    const pos = FLOW.indexOf(l.status);
+    const stageBox = html`<div class="stage-box">
+        ${l.status === 'not_interested'
+          ? html`<p class="lost-line">${badge(l)} ${l.lost_reason ? html`<span>${l.lost_reason}</span>` : ''}</p>`
+          : html`<ol class="stepper" aria-label="Stage">${FLOW.map((st, i) => html`<li class="s-${st} ${i < pos ? 'done' : i === pos ? 'current' : ''}" ${new Raw(i === pos ? 'aria-current="step"' : '')}><span class="dot"></span><span class="l">${LABEL.status[st]}</span></li>`)}</ol>
+            <p class="stage-line">${badge(l, { age: false })}${age ? html` <span class="${age.stuck ? 'age is-stuck' : 'muted'}">${age.text}</span>` : ''}${l.quote_amount && PRICED.includes(l.status) ? html` <span class="amount">${rupees(l.quote_amount)}</span>` : ''}</p>`}
+        <div class="btn-row">
+          ${nextStage ? html`<button class="btn tonal s-${nextStage}" type="button" data-to-stage="${nextStage}">Move to ${LABEL.status[nextStage]}</button>` : ''}
+          <button class="btn secondary" type="button" data-to-stage="">${nextStage ? 'Other stage' : 'Change stage'}</button>
+        </div>
+        <div id="move-wrap"></div>
+      </div>`;
+
     const timeline = interactions.length
       ? html`<ol class="timeline">${interactions.map((i) => html`<li class="k-${i.kind}">
-          <div class="t-head">${LABEL.kind[i.kind]}${i.met_with ? ` with ${i.met_name || LABEL.met[i.met_with].toLowerCase()}${i.met_name ? ` (${LABEL.met[i.met_with].toLowerCase()})` : ''}` : ''}</div>
-          <div class="t-meta">${fmtShort(i.date)}${isAdmin() || i.user_id !== state.user.id ? `, by ${i.user_name}` : ''}${i.status_after ? ` – marked ${LABEL.status[i.status_after].toLowerCase()}${i.lost_reason ? `: ${i.lost_reason}` : ''}` : ''}${i.quote_amount ? ` – ${rupees(i.quote_amount)}` : ''}${i.latitude != null ? ' – location saved' : ''}</div>
+          <div class="t-head">${i.kind === 'note' && moved(i) ? `Moved to ${LABEL.status[i.status_after]}` : LABEL.kind[i.kind]}${i.met_with ? ` with ${i.met_name || LABEL.met[i.met_with].toLowerCase()}${i.met_name ? ` (${LABEL.met[i.met_with].toLowerCase()})` : ''}` : ''}</div>
+          ${moved(i) ? html`<div class="t-move">${i.status_from ? html`${badge({ status: i.status_from }, { age: false })}<span class="arrow" aria-label="to">→</span>` : ''}${badge({ status: i.status_after }, { age: false })}${i.lost_reason ? html`<span class="small">${i.lost_reason}</span>` : ''}</div>` : ''}
+          <div class="t-meta">${fmtShort(i.date)}${isAdmin() || i.user_id !== state.user.id ? `, by ${i.user_name}` : ''}${i.quote_amount ? ` – ${rupees(i.quote_amount)}` : ''}${i.latitude != null ? ' – location saved' : ''}</div>
           ${i.comment ? html`<p class="t-body">${i.comment}</p>` : ''}
           ${i.kind !== 'note' && i.next_followup_date ? html`<div class="t-next">Next: ${LABEL.kind[i.next_followup_type].toLowerCase()} on ${fmtShort(i.next_followup_date)}${i.next_followup_time ? ` at ${fmtTime(i.next_followup_time)}` : ''}${i.next_followup_note ? ` – ${i.next_followup_note}` : ''}</div>` : ''}
         </li>`)}</ol>`
@@ -888,11 +937,9 @@
           <h2>${l.business_name}</h2>
           <p class="where">${[l.business_type, outletsText(l)].filter(Boolean).join(', ')}</p>
           <p class="where">${fullPlace(l)}</p>
-          <span class="status s-${l.status}">${LABEL.status[l.status]}</span>
-          ${l.quote_amount && PRICED.includes(l.status) ? html` <span class="amount">${rupees(l.quote_amount)}</span>` : ''}
-          ${isAdmin() ? html` <span class="small muted">Handled by ${l.salesperson}</span>` : ''}
-          ${l.status === 'not_interested' && l.lost_reason ? html`<p class="where">Reason: ${l.lost_reason}</p>` : ''}
+          ${isAdmin() ? html`<p class="small muted">Handled by ${l.salesperson}</p>` : ''}
         </div>
+        ${stageBox}
         <div class="next-box">${next}</div>
         <div id="reschedule-wrap"></div>
         ${contacts.length ? html`<ul class="contacts">${contacts.map(([role, name, phone]) => html`<li class="contact">
@@ -913,6 +960,44 @@
         <h2 class="section-head"><span>History</span><span class="count">${interactions.length}</span></h2>
         ${timeline}
         ${adminPanel}`,
+    });
+
+    on('[data-to-stage]', 'click', (e) => {
+      const wrap = qs('#move-wrap');
+      const pick = e.currentTarget.dataset.toStage;
+      const choices = STAGES.filter((st) => st !== l.status);
+      wrap.innerHTML = toHtml(html`<form class="form move-form" id="move-form" novalidate>
+        <div class="field"><span class="label">Move to</span>${seg('status', choices.map((st) => [st, LABEL.status[st]]), pick)}</div>
+        ${stageExtras({ ...l, status: pick || l.status })}
+        ${field('Why is it moving?', html`<textarea class="input" name="comment" maxlength="2000" rows="2" placeholder="e.g. Owner agreed on price, wants to start next month"></textarea>`, { required: true })}
+        ${pick && DONE.includes(pick) ? '' : html`<p class="hint">The next follow-up stays as it is. Use "Change date" to move it.</p>`}
+        <div class="btn-row field"><button class="btn" type="submit">Save</button><button class="btn secondary" type="button" id="move-cancel">Cancel</button></div>
+      </form>`);
+      const form = qs('#move-form');
+      bindStageExtras(form, l.quote_amount || null);
+      // Keep the amount box filled in when the lead already has a price.
+      if (l.quote_amount && !form.elements.quote_amount.value) form.elements.quote_amount.value = l.quote_amount;
+      form.dispatchEvent(new Event('change'));
+      form.elements.comment.focus();
+      form.scrollIntoView({ block: 'nearest' });
+      on('#move-cancel', 'click', () => (wrap.innerHTML = ''));
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const d = formData(form);
+        const missing = [];
+        if (!d.status) missing.push('the stage to move to');
+        const issue = d.status ? stageProblem(d) : null;
+        if (issue) missing.push(issue);
+        if (!d.comment) missing.push('a short note on why');
+        if (missing.length) return showError(form, new Error(`Please add ${missing.join(', ')}.`));
+        const x = readStageExtras(d);
+        if (x.quote_amount === l.quote_amount) delete x.quote_amount;
+        try {
+          await api('POST', `/leads/${l.id}/stage`, { status: d.status, comment: d.comment, ...x });
+          toast(`Moved to ${LABEL.status[d.status]}`);
+          viewLead(params, id);
+        } catch (err) { showError(form, err); }
+      });
     });
 
     on('#reschedule', 'click', () => {
@@ -999,7 +1084,8 @@
         ${seg('type_choice', [...m.business_types.map((t) => [t, t]), ['Other', 'Other']], typeChoice)}</div>
       <div data-other>${field('What kind of business?', html`<input class="input" name="type_other" list="dl-other-types" maxlength="80" autocomplete="off" placeholder="e.g. Bakery, Bar, Cloud kitchen" value="${typeChoice === 'Other' ? l.business_type : ''}">`, { required: true })}</div>
       ${field('Number of outlets', html`<input class="input input-short" type="number" name="outlets" min="1" max="9999" step="1" inputmode="numeric" placeholder="1" value="${l.outlets || ''}">`, { hint: 'How many branches they have. Use "Most outlets" on the Leads screen to see the biggest first.' })}
-      ${editing ? html`<div class="field"><span class="label">Stage</span>${seg('status', STAGES.map((st) => [st, LABEL.status[st]]), l.status)}</div>${stageExtras(l)}` : ''}
+      ${editing ? html`<input type="hidden" name="status" value="${l.status}">${stageExtras(l)}
+        <p class="hint">To change the stage, use "Move to…" on the lead page, so the reason is kept in history.</p>` : ''}
     </fieldset>`;
 
     const area = html`<fieldset class="fieldset">
@@ -1034,7 +1120,7 @@
           <legend>This visit</legend>
           <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], 'visit')}</div>
           ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required placeholder="e.g. Interested, wants a demo next week. Currently using another software."></textarea>`, { required: true })}
-          <div class="field"><span class="label">How interested are they?</span>${seg('status', [['new', 'Not sure yet'], ['interested', 'Interested'], ['quotation_sent', 'Quotation sent'], ['converted', 'Converted'], ['not_interested', 'Not interested']], 'new')}</div>
+          <div class="field"><span class="label">How interested are they?</span>${seg('status', [['visited', 'Not sure yet'], ['interested', 'Interested'], ['quotation_sent', 'Quotation sent'], ['closing', 'Closing'], ['converted', 'Converted'], ['not_interested', 'Not interested']], 'visited')}</div>
           ${stageExtras()}
         </fieldset>
         ${followupBlock()}`;

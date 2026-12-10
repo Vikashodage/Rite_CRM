@@ -8,8 +8,8 @@ Works in any phone browser and can be added to the home screen like an app. One 
 
 **For each lead (business)**
 - Business name; type (Restaurant, Hotel, Lodge, Cafe, Gym, Salon, Spa, or Other with the type typed in); number of outlets
-- Stage: New → Interested → Quotation sent → Converted (deal closed, setup still to do) → Setup done, or Not interested
-- Quotation amount in rupees, required when a quotation is sent and updatable at Converted if the final price changed. The form reads the number back ("₹4,50,000: 4.5 lakh") so an extra zero is easy to catch. Every change of price is kept in the history.
+- Stage: Visited → Interested → Quotation sent → Closing (negotiating the final terms) → Converted (deal signed, setup still to do) → Onboarded (set up and running), or Not interested
+- Quotation amount in rupees, required when a quotation is sent and updatable at Closing or Converted if the final price changed. The form reads the number back ("₹4,50,000: 4.5 lakh") so an extra zero is easy to catch. Every change of price is kept in the history.
 - A reason when a lead says no: Price too high, Using another provider, Happy with manual / register, Too small, Not needed now, Owner not interested, or typed in. Reviving the lead clears it.
 - Place: city, main area (Powai, Thane, Mulund…), sub-area or road, shop number or landmark, and an optional GPS pin
 - Owner, manager and staff: name and mobile for each, plus a business number (shop or office phone) for when nobody gives a personal number. At least one number is required.
@@ -22,9 +22,15 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - Area names are suggested as you type and spelling is matched to what's already saved ("powai" becomes "Powai"), so lists and filters group correctly. A salesperson sees area names from their own city only, never other people's leads.
 
 **Follow-ups**
-- Each visit or call sets the next follow-up: later today at a time, tomorrow, in 3 days, in a week, any date, or no follow-up; visit or call; and what to do next (Send quotation, Give demo, Meet the owner, Closing, Setup, Collect payment, or typed)
-- Home screen: overdue, today (sorted by time), tomorrow, a count for the rest of the week, the pipeline with a count and rupee value per stage, and "Why they said no" with a count per reason
-- Leads screen: filter by stage, area and follow-up; sort by most outlets or highest quotation
+- Each visit or call sets the next follow-up: later today at a time, tomorrow, in 3 days, in a week, any date, or no follow-up; visit or call; and what to do next (Send quotation, Give demo, Meet the owner, Close the deal, Setup, Collect payment, or typed)
+- Home screen: overdue, today (sorted by time), tomorrow, a count for the rest of the week, the pipeline with a count and rupee value per stage, how many leads moved to each stage this week, and "Why they said no" with a count per reason
+- Leads screen: one tab per stage with its count; filter by area and follow-up; sort by most outlets, highest quotation, or longest in stage
+
+**Tracking stages**
+- Every lead shows its stage as a coloured label and how long it has been there ("Quotation sent, for 17 days"). Leads stuck 14 days or more in an open stage are flagged in red.
+- The lead page shows a bar across the six forward stages, filled up to where the lead is, with a "Move to (next stage)" button and "Other stage" for jumps or going back.
+- Moving a stage needs a short note on why. The history shows each move as "from → to" with the note, so you can see how a deal progressed. The stage can't be changed from Edit, so no move goes unrecorded.
+- Logging a visit or call can also set the stage. Onboarded and Not interested clear the follow-up; other moves keep it.
 - Plan screen: a 14-day strip with a count per day; tap a day to see that day's list
 - Change the date without logging a visit ("shop was closed"); the change is kept in history
 
@@ -90,7 +96,7 @@ Everything is in one file (`rite-crm.db`). From **Team → My account**, the adm
 npm test
 ```
 
-The tests cover login, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin

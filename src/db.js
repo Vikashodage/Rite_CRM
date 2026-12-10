@@ -142,6 +142,79 @@ const MIGRATIONS = [
   ALTER TABLE interactions ADD COLUMN quote_amount INTEGER;
   ALTER TABLE interactions ADD COLUMN lost_reason TEXT;
   `,
+
+  // v4: the seven-stage pipeline. "new" becomes "visited", "setup_done" becomes
+  // "onboarded", and "closing" is added. stage_since is the date a lead entered
+  // its current stage; status_from records where each move started.
+  `
+  CREATE TABLE leads_v4 (
+    id                 INTEGER PRIMARY KEY,
+    owner_id           INTEGER NOT NULL REFERENCES users(id),
+    business_name      TEXT NOT NULL,
+    business_type      TEXT,
+    outlets            INTEGER,
+    status             TEXT NOT NULL DEFAULT 'visited'
+                       CHECK (status IN ('visited', 'interested', 'quotation_sent', 'closing',
+                                         'converted', 'onboarded', 'not_interested')),
+    stage_since        TEXT,
+    quote_amount       INTEGER,
+    lost_reason        TEXT,
+    city               TEXT,
+    area               TEXT,
+    sub_area           TEXT,
+    address            TEXT,
+    latitude           REAL,
+    longitude          REAL,
+    owner_name         TEXT,
+    owner_mobile       TEXT,
+    manager_name       TEXT,
+    manager_mobile     TEXT,
+    staff_name         TEXT,
+    staff_mobile       TEXT,
+    business_mobile    TEXT,
+    next_followup_date TEXT,
+    next_followup_time TEXT,
+    next_followup_type TEXT CHECK (next_followup_type IN ('visit', 'call')),
+    next_followup_note TEXT,
+    last_contact_date  TEXT,
+    created_by         INTEGER REFERENCES users(id),
+    created_date       TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+  );
+  INSERT INTO leads_v4 (id, owner_id, business_name, business_type, outlets, status, quote_amount,
+    lost_reason, city, area, sub_area, address, latitude, longitude, owner_name, owner_mobile,
+    manager_name, manager_mobile, staff_name, staff_mobile, business_mobile, next_followup_date,
+    next_followup_time, next_followup_type, next_followup_note, last_contact_date, created_by,
+    created_date, created_at, updated_at)
+  SELECT id, owner_id, business_name, business_type, outlets,
+    CASE status WHEN 'new' THEN 'visited' WHEN 'setup_done' THEN 'onboarded' ELSE status END,
+    quote_amount, lost_reason, city, area, sub_area, address, latitude, longitude, owner_name,
+    owner_mobile, manager_name, manager_mobile, staff_name, staff_mobile, business_mobile,
+    next_followup_date, next_followup_time, next_followup_type, next_followup_note,
+    last_contact_date, created_by, created_date, created_at, updated_at
+  FROM leads;
+  DROP TABLE leads;
+  ALTER TABLE leads_v4 RENAME TO leads;
+  CREATE INDEX leads_owner ON leads(owner_id);
+  CREATE INDEX leads_followup ON leads(next_followup_date);
+  CREATE INDEX leads_created ON leads(created_date);
+  CREATE INDEX leads_city_area ON leads(city, area);
+  CREATE INDEX leads_status ON leads(status);
+
+  UPDATE interactions
+    SET status_after = CASE status_after WHEN 'new' THEN 'visited' ELSE 'onboarded' END
+    WHERE status_after IN ('new', 'setup_done');
+  ALTER TABLE interactions ADD COLUMN status_from TEXT;
+
+  -- Best guess for existing leads: the first visit of the latest run in the current stage.
+  UPDATE leads SET stage_since = COALESCE(
+    (SELECT MIN(i.date) FROM interactions i
+      WHERE i.lead_id = leads.id AND i.status_after = leads.status
+        AND i.date >= COALESCE((SELECT MAX(j.date) FROM interactions j
+          WHERE j.lead_id = leads.id AND j.status_after IS NOT NULL AND j.status_after != leads.status), '')),
+    created_date);
+  `,
 ];
 
 function openDb(file) {

@@ -290,12 +290,32 @@ test('rescheduling is recorded as a note', async () => {
   assert.match(r.data.interactions[0].comment, /^Follow-up moved from .+ to .+ 5 pm: Owner back in the evening$/);
   const d0 = await ravi.get('/dashboard');
   assert.deepEqual(d0.data.due_today.map((l) => l.id), [raviLead.id]);
-  // Setup stage after converting
-  const s = await ravi.patch(`/leads/${raviLead.id}`, { status: 'setup_done', city: 'Delhi' });
-  assert.equal(s.data.lead.status, 'setup_done');
-  assert.equal(s.data.lead.city, 'Mumbai', 'a salesperson cannot move a lead to another city');
+  // The stage is changed with "Move stage" (with a note), not through the edit form.
+  const viaEdit = await ravi.patch(`/leads/${raviLead.id}`, { status: 'onboarded' });
+  assert.equal(viaEdit.status, 400);
+  const c = await ravi.patch(`/leads/${raviLead.id}`, { city: 'Delhi' });
+  assert.equal(c.data.lead.city, 'Mumbai', 'a salesperson cannot move a lead to another city');
+  const noNote = await ravi.post(`/leads/${raviLead.id}/stage`, { status: 'closing' });
+  assert.equal(noNote.status, 400);
+  const closing = await ravi.post(`/leads/${raviLead.id}/stage`, { status: 'closing', comment: 'Owner agreed on price, wants 2 weeks' });
+  assert.equal(closing.status, 200, JSON.stringify(closing.data));
+  assert.equal(closing.data.lead.status, 'closing');
+  assert.equal(closing.data.lead.stage_since, today);
+  assert.equal(closing.data.lead.next_followup_date, today, 'an open stage keeps the follow-up');
+  const note = closing.data.interactions[0];
+  assert.deepEqual([note.kind, note.status_from, note.status_after], ['note', 'quotation_sent', 'closing']);
+  assert.equal((await ravi.post(`/leads/${raviLead.id}/stage`, { status: 'closing', comment: 'again' })).status, 400);
+  const s = await ravi.post(`/leads/${raviLead.id}/stage`, { status: 'onboarded', comment: 'Setup finished' });
+  assert.equal(s.data.lead.status, 'onboarded');
+  assert.equal(s.data.lead.next_followup_date, null, 'a finished stage clears the follow-up');
   const open = await ravi.get('/leads?status=open');
   assert.ok(!open.data.leads.some((l) => l.id === raviLead.id));
+  const tabs = (await ravi.get('/leads?status=open')).data.stage_counts;
+  assert.equal(tabs.onboarded, 1, 'tab counts ignore the stage filter');
+  const week = (await ravi.get('/dashboard')).data.moves_week;
+  assert.equal(week.closing, 1);
+  assert.equal(week.onboarded, 1);
+  assert.equal(week.quotation_sent, 1);
   await ravi.post(`/leads/${raviLead.id}/followup`, { next_followup_date: tomorrow });
   // Notes don't count as visits or calls
   const d = await ravi.get('/dashboard');
@@ -356,10 +376,13 @@ test('quotation amounts add up in the pipeline; a reason is needed for not inter
   assert.equal(back.data.lead.lost_reason, null);
   assert.equal((await priya.get('/dashboard')).data.lost_reasons.length, 0);
   // Edit form: marking not interested also needs a reason.
-  const e1 = await priya.patch(`/leads/${b.data.lead.id}`, { status: 'not_interested' });
+  // Moving to not interested also needs a reason.
+  const e1 = await priya.post(`/leads/${b.data.lead.id}/stage`, { status: 'not_interested', comment: 'Changed their mind' });
   assert.equal(e1.status, 400);
-  const e2 = await priya.patch(`/leads/${b.data.lead.id}`, { status: 'not_interested', lost_reason: 'Too small' });
+  const e2 = await priya.post(`/leads/${b.data.lead.id}/stage`, { status: 'not_interested', comment: 'Changed their mind', lost_reason: 'Too small' });
   assert.equal(e2.data.lead.lost_reason, 'Too small');
+  const e3 = await priya.patch(`/leads/${b.data.lead.id}`, { lost_reason: 'Not needed now' });
+  assert.equal(e3.data.lead.lost_reason, 'Not needed now', 'the reason can be corrected on the edit screen');
 });
 
 test('requests without the app header are blocked', async () => {
@@ -440,8 +463,15 @@ test('upgrading a version-1 database keeps leads and visit history', () => {
   old.pragma('user_version = 1');
   old.prepare("INSERT INTO users VALUES (1, 'A', 'a', NULL, 'x', 'sales', 1, 'now')").run();
   old.prepare(`INSERT INTO leads (id, owner_id, business_name, status, city, area, owner_mobile, next_followup_date,
-    created_date, created_at, updated_at) VALUES (7, 1, 'Old Shop', 'converted', 'Pune', 'Baner', '9000000000', '2026-12-20', '2026-12-01', 'now', 'now')`).run();
-  old.prepare("INSERT INTO interactions (lead_id, user_id, kind, date, comment, created_at) VALUES (7, 1, 'visit', '2026-12-01', 'hello', 'now')").run();
+    created_date, created_at, updated_at) VALUES (7, 1, 'Old Shop', 'converted', 'Pune', 'Baner', '9000000000', '2026-12-20', '2026-11-20', 'now', 'now')`).run();
+  old.prepare(`INSERT INTO leads (id, owner_id, business_name, status, owner_mobile, created_date, created_at, updated_at)
+    VALUES (8, 1, 'New Shop', 'new', '9000000001', '2026-12-02', 'now', 'now')`).run();
+  const visit = old.prepare("INSERT INTO interactions (lead_id, user_id, kind, date, comment, status_after, created_at) VALUES (?, 1, 'visit', ?, 'hello', ?, 'now')");
+  visit.run(7, '2026-11-20', 'interested');
+  visit.run(7, '2026-12-01', 'converted');
+  visit.run(7, '2026-12-05', 'converted');
+  visit.run(8, '2026-12-02', 'new');
+  old.close();
   old.close();
   const db2 = openDb(file);
   assert.equal(db2.pragma('user_version', { simple: true }), MIGRATIONS.length);
@@ -449,7 +479,12 @@ test('upgrading a version-1 database keeps leads and visit history', () => {
   assert.equal(lead.business_name, 'Old Shop');
   assert.equal(lead.status, 'converted');
   assert.equal(lead.outlets, null);
-  assert.equal(db2.prepare('SELECT COUNT(*) AS n FROM interactions WHERE lead_id = 7').get().n, 1);
-  db2.prepare("UPDATE leads SET status = 'setup_done' WHERE id = 7").run();
+  assert.equal(lead.stage_since, '2026-12-01', 'in Converted since the first visit that marked it');
+  assert.equal(db2.prepare('SELECT COUNT(*) AS n FROM interactions WHERE lead_id = 7').get().n, 3);
+  const renamed = db2.prepare('SELECT * FROM leads WHERE id = 8').get();
+  assert.equal(renamed.status, 'visited', '"new" is now "visited"');
+  assert.equal(db2.prepare('SELECT status_after FROM interactions WHERE lead_id = 8').get().status_after, 'visited');
+  db2.prepare("UPDATE leads SET status = 'onboarded' WHERE id = 7").run();
+  assert.throws(() => db2.prepare("UPDATE leads SET status = 'setup_done' WHERE id = 7").run(), /CHECK/);
   db2.close();
 });
