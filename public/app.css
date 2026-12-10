@@ -1053,7 +1053,7 @@ details.panel > .inner { padding: 0 16px 16px; }
 .login-card h1 { margin: 0; font-size: 1.6rem; color: var(--text); }
 .login-card p { margin: 4px 0 8px; color: var(--muted); }
 .login-card .btn { margin-top: 20px; }
-.login-card .error-box { margin: 16px 0 0; }
+.login-card .error-box { margin: 12px 0 4px; }
 
 /* ---------- toast ---------- */
 
@@ -1082,3 +1082,12 @@ details.panel > .inner { padding: 0 16px 16px; }
 
 .icon { width: 22px; height: 22px; flex: none; }
 .icon.sm { width: 18px; height: 18px; }
+
+/* ---------- PIN login ---------- */
+
+[hidden] { display: none !important; }
+.pin-input { font-variant-numeric: tabular-nums; letter-spacing: .3em; }
+.login-switch { display: block; margin: 18px auto 0; font-size: .95rem; }
+.pin-show { font-family: var(--stamp-font); font-size: 1.25rem; letter-spacing: .08em; }
+.ok-box .wa-send { margin-top: 10px; display: flex; width: max-content; }
+.tag.late { background: var(--late-wash); color: var(--late-text); }

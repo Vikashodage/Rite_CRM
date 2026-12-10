@@ -54,6 +54,11 @@ function client() {
       assert.equal(r.status, 200, `login ${username}: ${JSON.stringify(r.data)}`);
       return r;
     },
+    pinLogin: async (mobile, pin) => {
+      const r = await call('POST', '/login', { mobile, pin });
+      assert.equal(r.status, 200, `login ${mobile}: ${JSON.stringify(r.data)}`);
+      return r;
+    },
   };
 }
 
@@ -70,24 +75,85 @@ let priyaLead;
 
 test('admin logs in and creates two salespeople', async () => {
   await admin.login('boss', 'boss-password-1');
-  const noCity = await admin.post('/users', { name: 'X', username: 'nocity', password: 'xxxx-xxxx-1' });
+  const noCity = await admin.post('/users', { name: 'X', mobile: '9000000001', pin: '482913' });
   assert.equal(noCity.status, 400, 'a salesperson must have a city');
-  const a = await admin.post('/users', { name: 'Ravi', username: 'ravi', password: 'ravi-pass-123', mobile: '98765 43210', city: 'Mumbai' });
+  const a = await admin.post('/users', { name: 'Ravi Patil', mobile: '98765 43210', city: 'Mumbai', pin: '482913' });
   assert.equal(a.status, 201);
   assert.equal(a.data.user.city, 'Mumbai');
+  assert.equal(a.data.user.username, 'ravi', 'username made from the name');
+  assert.equal(a.data.user.has_pin, true);
   raviId = a.data.user.id;
-  const b = await admin.post('/users', { name: 'Priya', username: 'priya', password: 'priya-pass-123', city: ' pune ' });
+  const b = await admin.post('/users', { name: 'Priya', mobile: '+91 91234 56780', city: ' pune ', pin: '731846' });
   assert.equal(b.data.user.city, 'pune');
   assert.equal(b.status, 201);
   priyaId = b.data.user.id;
-  await ravi.login('ravi', 'ravi-pass-123');
-  await priya.login('priya', 'priya-pass-123');
+  // The mobile number can be typed any way.
+  await ravi.pinLogin('+91 98765-43210', '482913');
+  await priya.pinLogin('091234 56780', '731846');
 });
 
-test('wrong password is rejected', async () => {
+test('wrong PIN is rejected; salespeople need a mobile and a hard PIN', async () => {
   const c = client();
-  const r = await c.post('/login', { username: 'ravi', password: 'nope-nope' });
-  assert.equal(r.status, 401);
+  assert.equal((await c.post('/login', { mobile: '9876543210', pin: '000001' })).status, 401);
+  assert.equal((await c.post('/login', { mobile: '9999999999', pin: '482913' })).status, 401, 'unknown number');
+  assert.equal((await c.post('/login', { username: 'ravi', password: 'nope-nope' })).status, 401);
+  const add = (body) => admin.post('/users', { name: 'Sunil', city: 'Mumbai', ...body });
+  assert.match((await add({ mobile: '9876543210', pin: '371946' })).data.error, /Ravi Patil already uses this mobile/);
+  assert.match((await add({ mobile: '022 2857 1234', pin: '371946' })).data.error, /10-digit mobile/);
+  assert.match((await add({ pin: '371946' })).data.error, /10-digit mobile/);
+  for (const pin of ['123456', '111111', '987654', '121212', '456456', '431122']) {
+    assert.match((await add({ mobile: '9876431122', pin })).data.error, /too easy/, pin);
+  }
+  assert.match((await add({ mobile: '9876431122', pin: '12345' })).data.error, /exactly 6 digits/);
+  assert.match((await add({ mobile: '9876431122', pin: 'abcdef' })).data.error, /exactly 6 digits/);
+  assert.equal((await admin.post('/users', { name: 'New Admin', role: 'admin', password: 'short' })).status, 400, 'admins need a username and password');
+});
+
+test('five wrong PINs lock the account until the admin resets the PIN', async () => {
+  const u = await admin.post('/users', { name: 'Lock Test', mobile: '9811122233', city: 'Mumbai', pin: '582914' });
+  assert.equal(u.status, 201);
+  const c = client();
+  for (let i = 0; i < 4; i++) assert.equal((await c.post('/login', { mobile: '9811122233', pin: '000101' })).status, 401);
+  const fifth = await c.post('/login', { mobile: '9811122233', pin: '000101' });
+  assert.equal(fifth.status, 429);
+  assert.match(fifth.data.error, /Try again in 15 minutes, or ask your admin to reset your PIN/);
+  assert.equal((await c.post('/login', { mobile: '9811122233', pin: '582914' })).status, 429, 'locked even with the right PIN');
+  const listed = (await admin.get('/users')).data.users.find((x) => x.id === u.data.user.id);
+  assert.equal(listed.pin_locked, true);
+  assert.equal((await admin.patch(`/users/${u.data.user.id}`, { pin: '693027' })).status, 200);
+  await c.pinLogin('9811122233', '693027');
+  // Tries sent all at once still stop at the limit.
+  const d = client();
+  const burst = await Promise.all(Array.from({ length: 12 }, () => d.post('/login', { mobile: '9811122233', pin: '000101' })));
+  assert.ok(burst.filter((r) => r.status === 401).length <= 4, burst.map((r) => r.status).join(','));
+  await admin.patch(`/users/${u.data.user.id}`, { active: false });
+});
+
+test('admins use a password, salespeople a PIN; changing role needs the new one', async () => {
+  const u = await admin.post('/users', { name: 'Meena Rao', mobile: '9822334455', city: 'Pune', pin: '815273' });
+  const id = u.data.user.id;
+  assert.equal(u.data.user.username, 'meena');
+  assert.equal((await admin.patch(`/users/${id}`, { password: 'meena-pass-123' })).status, 400, 'no password for a salesperson');
+  assert.match((await admin.patch(`/users/${id}`, { role: 'admin' })).data.error, /Set a password/);
+  assert.equal((await admin.patch(`/users/${id}`, { role: 'admin', password: 'meena-pass-123' })).status, 200);
+  const c = client();
+  assert.equal((await c.post('/login', { mobile: '9822334455', pin: '815273' })).status, 401, 'PIN no longer works for an admin');
+  await c.login('meena', 'meena-pass-123');
+  assert.equal((await admin.patch(`/users/${id}`, { pin: '815273' })).status, 400, 'no PIN for an admin');
+  assert.match((await admin.patch(`/users/${id}`, { role: 'sales' })).data.error, /Set a PIN/);
+  assert.equal((await admin.patch(`/users/${id}`, { role: 'sales', pin: '926384' })).status, 200);
+  assert.equal((await client().post('/login', { username: 'meena', password: 'meena-pass-123' })).status, 401);
+  await client().pinLogin('9822334455', '926384');
+  // A salesperson who still has an old password is pointed to the PIN.
+  db.prepare('UPDATE users SET password_hash = (SELECT password_hash FROM users WHERE username = ?) WHERE id = ?').run('boss', id);
+  const old = await client().post('/login', { username: 'meena', password: 'boss-password-1' });
+  assert.equal(old.status, 403);
+  assert.match(old.data.error, /mobile number and PIN/);
+  // The mobile can be changed, but not to someone else's.
+  assert.match((await admin.patch(`/users/${id}`, { mobile: '9876543210' })).data.error, /Ravi Patil already uses/);
+  assert.equal((await admin.patch(`/users/${id}`, { mobile: '9822334466' })).status, 200);
+  await client().pinLogin('9822334466', '926384');
+  await admin.patch(`/users/${id}`, { active: false });
 });
 
 test('salesperson creates a lead with a first visit and a follow-up', async () => {
@@ -403,7 +469,7 @@ test('deactivating a user signs them out immediately', async () => {
   assert.equal(r.status, 200);
   assert.equal((await priya.get('/me')).status, 401);
   const again = client();
-  const login = await again.post('/login', { username: 'priya', password: 'priya-pass-123' });
+  const login = await again.post('/login', { mobile: '9123456780', pin: '731846' });
   assert.equal(login.status, 401);
 });
 
@@ -429,13 +495,26 @@ test('admin can delete a lead', async () => {
   assert.equal((await admin.get(`/leads/${priyaLead.id}`)).status, 404);
 });
 
-test('changing password signs out other sessions', async () => {
+test('changing PIN signs out other sessions', async () => {
   const phone2 = client();
-  await phone2.login('ravi', 'ravi-pass-123');
-  const r = await ravi.post('/me/password', { current: 'ravi-pass-123', next: 'ravi-new-pass-1' });
+  await phone2.pinLogin('9876543210', '482913');
+  assert.match((await ravi.post('/me/pin', { current: '000000', next: '305829' })).data.error, /Current PIN is wrong/);
+  assert.match((await ravi.post('/me/pin', { current: '482913', next: '135135' })).data.error, /too easy/);
+  assert.match((await ravi.post('/me/password', { current: 'x', next: 'xxxxxxxxx' })).data.error, /Change PIN/);
+  const r = await ravi.post('/me/pin', { current: '482913', next: '305829' });
   assert.equal(r.status, 200);
   assert.equal((await phone2.get('/me')).status, 401);
   assert.equal((await ravi.get('/me')).status, 200);
+  await client().pinLogin('9876543210', '305829');
+});
+
+test('changing the admin password signs out other sessions', async () => {
+  const pc = client();
+  await pc.login('boss', 'boss-password-1');
+  assert.equal((await admin.post('/me/password', { current: 'boss-password-1', next: 'boss-password-2' })).status, 200);
+  assert.equal((await pc.get('/me')).status, 401);
+  assert.equal((await admin.get('/me')).status, 200);
+  assert.equal((await admin.post('/me/pin', { current: '1', next: '305829' })).status, 400);
 });
 
 test('phone normalisation', () => {

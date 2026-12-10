@@ -12,6 +12,9 @@ const {
   requireUser,
   requireAdmin,
   createLoginLimiter,
+  PIN_TRIES,
+  PIN_LOCK_MINUTES,
+  checkPin,
 } = require('./auth');
 const U = require('./util');
 const { HttpError, str } = U;
@@ -365,13 +368,95 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     role: u.role,
     city: u.city || null,
     active: !!u.active,
+    has_pin: !!u.pin_hash,
+    pin_locked: !!(u.pin_locked_until && u.pin_locked_until > U.nowIso()),
     created_at: u.created_at,
   });
+
+  // Salespeople have no password; this marker never matches one.
+  const NO_PASSWORD = 'pin-only';
+
+  // A salesperson logs in with this number, so it must be a real mobile and nobody else's.
+  function loginMobile(v, exceptId) {
+    const m = phone(v, 'Mobile');
+    const key = U.phoneKey(m);
+    if (!key || key.length !== 10 || (U.COUNTRY_CODE === '91' && !/^[6-9]/.test(key))) {
+      throw new HttpError(400, 'Enter their 10-digit mobile number. They log in with it.');
+    }
+    const clash = db
+      .prepare('SELECT id, name, mobile FROM users WHERE mobile IS NOT NULL AND id != ?')
+      .all(exceptId || 0)
+      .find((u) => U.phoneKey(u.mobile) === key);
+    if (clash) throw new HttpError(400, `${clash.name} already uses this mobile number.`);
+    return m;
+  }
+
+  function salesByMobile(key) {
+    return db
+      .prepare("SELECT * FROM users WHERE role = 'sales' AND mobile IS NOT NULL")
+      .all()
+      .find((u) => U.phoneKey(u.mobile) === key);
+  }
+
+  // Salespeople don't type a username; make one from their name for exports and logs.
+  function autoUsername(name) {
+    const words = name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]+/g, '').split(/\s+/).filter(Boolean);
+    let base = words[0] || '';
+    if (base.length < 3) base = words.join('.');
+    if (base.length < 3) base = 'sales';
+    base = base.slice(0, 30);
+    for (let n = 1; ; n++) {
+      const u = n === 1 ? base : `${base}${n}`;
+      if (!q.userByUsername.get(u)) return u;
+    }
+  }
+
+  const lockedError = (until) => {
+    const min = Math.max(1, Math.ceil((new Date(until) - Date.now()) / 60000));
+    return new HttpError(
+      429,
+      `Too many wrong PINs. Try again in ${min} minute${min === 1 ? '' : 's'}, or ask your admin to reset your PIN.`
+    );
+  };
+  let dummyHash = null; // so a wrong number takes as long to check as a wrong PIN
+
+  async function pinLogin(req, res, body) {
+    const key = U.phoneKey(U.normalizePhone(body.mobile));
+    const pin = String(body.pin || '');
+    if (!key || !pin) throw new HttpError(400, 'Enter your mobile number and PIN.');
+    limiter.check(req, `pin:${key}`);
+    const user = salesByMobile(key);
+    if (!user || !user.active || !user.pin_hash) {
+      dummyHash = dummyHash || (await hashPassword('no-such-user'));
+      await verifyPassword(pin, dummyHash);
+      limiter.fail(req, `pin:${key}`);
+      throw new HttpError(401, 'Wrong mobile number or PIN.');
+    }
+    if (user.pin_locked_until && user.pin_locked_until > U.nowIso()) throw lockedError(user.pin_locked_until);
+    // Count the try before checking it, so tries sent all at once can't slip past the limit.
+    const tries = db.prepare('UPDATE users SET pin_fails = pin_fails + 1 WHERE id = ? RETURNING pin_fails').get(user.id).pin_fails;
+    const lock = () => {
+      const until = new Date(Date.now() + PIN_LOCK_MINUTES * 60000).toISOString();
+      db.prepare('UPDATE users SET pin_fails = 0, pin_locked_until = ? WHERE id = ?').run(until, user.id);
+      return lockedError(until);
+    };
+    if (tries > PIN_TRIES) throw lock();
+    if (!(await verifyPassword(pin, user.pin_hash))) {
+      limiter.fail(req, `pin:${key}`);
+      if (tries >= PIN_TRIES) throw lock();
+      throw new HttpError(401, 'Wrong mobile number or PIN.');
+    }
+    db.prepare('UPDATE users SET pin_fails = 0, pin_locked_until = NULL WHERE id = ?').run(user.id);
+    limiter.clear(req, `pin:${key}`);
+    auth.startSession(req, res, user.id);
+    res.json({ user: publicUser(user) });
+  }
 
   // =========================================================
   // Auth
   // =========================================================
   api.post('/login', async (req, res) => {
+    if (req.body?.mobile !== undefined) return pinLogin(req, res, req.body);
     const username = String(req.body?.username || '').trim();
     const password = String(req.body?.password || '');
     limiter.check(req, username);
@@ -382,6 +467,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       throw new HttpError(401, 'Wrong username or password.');
     }
     limiter.clear(req, username);
+    if (user.role !== 'admin') {
+      throw new HttpError(403, 'Salespeople log in with their mobile number and PIN. Ask your admin for your PIN.');
+    }
     auth.startSession(req, res, user.id);
     res.json({ user: publicUser(user) });
   });
@@ -401,11 +489,31 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
   api.post('/me/password', requireUser, async (req, res) => {
     const { current, next } = req.body || {};
     const user = q.userById.get(req.user.id);
+    if (user.role !== 'admin') throw new HttpError(400, 'You log in with a PIN. Change it under Change PIN.');
     if (!(await verifyPassword(String(current || ''), user.password_hash))) {
       throw new HttpError(400, 'Current password is wrong.');
     }
     checkPasswordStrength(next);
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(next), user.id);
+    // Sign out other devices.
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    auth.startSession(req, res, user.id);
+    res.json({ ok: true });
+  });
+
+  api.post('/me/pin', requireUser, async (req, res) => {
+    const { current, next } = req.body || {};
+    const user = q.userById.get(req.user.id);
+    if (user.role !== 'sales') throw new HttpError(400, 'Admins log in with a password. Change it under Change password.');
+    if (!user.pin_hash || !(await verifyPassword(String(current || ''), user.pin_hash))) {
+      throw new HttpError(400, 'Current PIN is wrong.');
+    }
+    checkPin(next, user.mobile);
+    if (next === current) throw new HttpError(400, 'Pick a PIN different from the current one.');
+    db.prepare('UPDATE users SET pin_hash = ?, pin_fails = 0, pin_locked_until = NULL WHERE id = ?').run(
+      await hashPassword(next),
+      user.id
+    );
     // Sign out other devices.
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
     auth.startSession(req, res, user.id);
@@ -898,25 +1006,41 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     res.json({ users: users.map((u) => ({ ...publicUser(u), lead_count: u.lead_count })) });
   });
 
+  // Salespeople: name, mobile, city and a PIN. Admins: name, username and password.
   api.post('/users', requireAdmin, async (req, res) => {
     const b = req.body || {};
     const name = str(b.name, 100);
-    const username = str(b.username, 40);
     if (!name) throw new HttpError(400, 'Name is required.');
-    if (!username || !/^[a-zA-Z0-9._-]{3,40}$/.test(username)) {
-      throw new HttpError(400, 'Username: 3–40 letters, numbers, dots, dashes or underscores.');
-    }
-    if (q.userByUsername.get(username)) throw new HttpError(400, 'That username is taken.');
     const role = b.role === 'admin' ? 'admin' : 'sales';
+    let username = str(b.username, 40);
+    if (username || role === 'admin') {
+      if (!username || !/^[a-zA-Z0-9._-]{3,40}$/.test(username)) {
+        throw new HttpError(400, 'Username: 3–40 letters, numbers, dots, dashes or underscores.');
+      }
+      if (q.userByUsername.get(username)) throw new HttpError(400, 'That username is taken.');
+    }
     const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
-    if (role === 'sales' && !city) throw new HttpError(400, 'Choose the city this salesperson works in.');
-    checkPasswordStrength(b.password);
-    const mobile = phone(b.mobile, 'Mobile');
+    let mobile;
+    let passwordHash;
+    let pinHash = null;
+    if (role === 'sales') {
+      mobile = loginMobile(b.mobile);
+      if (!city) throw new HttpError(400, 'Choose the city this salesperson works in.');
+      checkPin(b.pin, mobile);
+      passwordHash = NO_PASSWORD;
+      pinHash = await hashPassword(b.pin);
+      username = username || autoUsername(name);
+    } else {
+      mobile = b.mobile ? loginMobile(b.mobile) : null;
+      checkPasswordStrength(b.password);
+      passwordHash = await hashPassword(b.password);
+    }
     const info = db
       .prepare(
-        'INSERT INTO users (name, username, mobile, city, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+        `INSERT INTO users (name, username, mobile, city, password_hash, pin_hash, role, active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
       )
-      .run(name, username, mobile, city, await hashPassword(b.password), role, U.nowIso());
+      .run(name, username, mobile, city, passwordHash, pinHash, role, U.nowIso());
     res.status(201).json({ user: publicUser(q.userById.get(info.lastInsertRowid)) });
   });
 
@@ -929,16 +1053,40 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       changes.name = str(b.name, 100);
       if (!changes.name) throw new HttpError(400, 'Name is required.');
     }
-    if (b.mobile !== undefined) changes.mobile = phone(b.mobile, 'Mobile');
+    if (b.role !== undefined) changes.role = b.role === 'admin' ? 'admin' : 'sales';
+    const role = changes.role || user.role;
+    if (b.mobile !== undefined) {
+      changes.mobile = role === 'sales' || b.mobile ? loginMobile(b.mobile, user.id) : null;
+    }
+    const mobile = changes.mobile !== undefined ? changes.mobile : user.mobile;
     if (b.city !== undefined) {
       changes.city = snapPlace({ city: clean(str(b.city, 80)) }).city;
-      if (!changes.city && (b.role || user.role) === 'sales') throw new HttpError(400, 'A salesperson needs a city.');
+      if (!changes.city && role === 'sales') throw new HttpError(400, 'A salesperson needs a city.');
     }
-    if (b.role !== undefined) changes.role = b.role === 'admin' ? 'admin' : 'sales';
     if (b.active !== undefined) changes.active = b.active ? 1 : 0;
     if (b.password !== undefined) {
+      if (role !== 'admin') throw new HttpError(400, 'Salespeople log in with a PIN, not a password.');
       checkPasswordStrength(b.password);
       changes.password_hash = await hashPassword(b.password);
+    }
+    if (b.pin !== undefined) {
+      if (role !== 'sales') throw new HttpError(400, 'Admins log in with a password, not a PIN.');
+      checkPin(b.pin, mobile);
+      changes.pin_hash = await hashPassword(b.pin);
+      changes.pin_fails = 0;
+      changes.pin_locked_until = null;
+    }
+    if (changes.role && changes.role !== user.role) {
+      if (role === 'admin') {
+        // Everything is visible to an admin, so a 6-digit PIN isn't enough to guard it.
+        if (!changes.password_hash) throw new HttpError(400, 'Set a password for their admin login.');
+        changes.pin_hash = null;
+      } else {
+        if (!(changes.city !== undefined ? changes.city : user.city)) throw new HttpError(400, 'A salesperson needs a city.');
+        if (changes.mobile === undefined) loginMobile(user.mobile, user.id);
+        if (!changes.pin_hash) throw new HttpError(400, 'Set a PIN for their mobile login.');
+        changes.password_hash = NO_PASSWORD;
+      }
     }
     const isSelf = user.id === req.user.id;
     if (isSelf && (changes.active === 0 || changes.role === 'sales')) {
@@ -951,8 +1099,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
         id: user.id,
       });
     }
-    // Deactivating or resetting a password signs that person out everywhere.
-    if (!isSelf && (changes.active === 0 || changes.password_hash)) {
+    // Deactivating or resetting a password or PIN signs that person out everywhere.
+    if (!isSelf && (changes.active === 0 || changes.password_hash || changes.pin_hash)) {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
     }
     res.json({ user: publicUser(q.userById.get(user.id)) });

@@ -215,6 +215,13 @@ const MIGRATIONS = [
           WHERE j.lead_id = leads.id AND j.status_after IS NOT NULL AND j.status_after != leads.status), '')),
     created_date);
   `,
+
+  // v5: salespeople log in with mobile number + 6-digit PIN. Wrong PINs lock the account for a while.
+  `
+  ALTER TABLE users ADD COLUMN pin_hash TEXT;
+  ALTER TABLE users ADD COLUMN pin_fails INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE users ADD COLUMN pin_locked_until TEXT;
+  `,
 ];
 
 function openDb(file) {

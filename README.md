@@ -34,9 +34,17 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - Plan screen: a 14-day strip with a count per day; tap a day to see that day's list
 - Change the date without logging a visit ("shop was closed"); the change is kept in history
 
+**Logging in**
+- Salespeople log in with their mobile number and a 6-digit PIN. The admin sets the PIN when adding them (one is suggested) and can send the login details on WhatsApp in one tap. Salespeople can change their PIN from the Me page.
+- Easy-to-guess PINs are refused: 123456, 111111, patterns like 121212 or 123123, and the last digits of their own mobile number.
+- Five wrong PINs lock that account for 15 minutes. The admin sees "Locked" on the Team page, and setting a new PIN unlocks it straight away.
+- The admin logs in with a username and password, because an admin account can see every lead. "Admin? Log in with username and password" is under the login button.
+- Logins last 30 days on each phone, so people rarely type their PIN. Changing a PIN or deactivating someone signs them out everywhere.
+- No SMS or OTP service is needed, so there is nothing to register and no cost per login.
+
 **Access**
 - The admin creates accounts. Salespeople see only their own leads; the admin sees everyone's and can filter by person.
-- Admin can set or change a salesperson's city, reassign one lead or all of someone's leads, deactivate an account (signs them out at once), reset passwords, delete leads, export everything to CSV (opens in Excel), and download a full backup.
+- Admin can set or change a salesperson's city, reassign one lead or all of someone's leads, change a salesperson's mobile number, deactivate an account (signs them out at once), reset PINs and passwords, delete leads, export everything to CSV (opens in Excel), and download a full backup.
 - Salespeople cannot delete leads, export data, or see who else has which shop. If they enter a number that another salesperson already has, they get a warning without any details.
 
 **Small things that matter in the field**
@@ -56,7 +64,7 @@ npm install
 ADMIN_PASSWORD='pick-a-strong-one' npm start
 ```
 
-Open http://localhost:3000 and log in as `admin` with that password. Add your salespeople from the **Team** tab.
+Open http://localhost:3000, tap "Admin? Log in with username and password", and log in as `admin` with that password. Add your salespeople from the **Team** tab: name, mobile number, city and PIN.
 
 To try it with demo data first (on an empty database):
 
@@ -64,7 +72,7 @@ To try it with demo data first (on an empty database):
 npm run seed
 ```
 
-Demo logins: `admin` / `admin-demo-1`, `ravi` / `ravi-demo-1` (Mumbai), `priya` / `priya-demo-1` (Pune). The sample businesses are in `demo/sample-data.js`. Delete the `data/` folder to start fresh.
+Demo logins: admin `admin` / `admin-demo-1`; Ravi (Mumbai) mobile `9822000001`, PIN `482913`; Priya (Pune) mobile `9822000002`, PIN `731846`. The sample businesses are in `demo/sample-data.js`. Delete the `data/` folder to start fresh.
 
 Upgrading from the first version: the database upgrades itself on start and keeps every lead and visit. Existing salespeople have no city until you set one on the **Team** tab; until then they type the city themselves.
 
@@ -76,7 +84,7 @@ Example with Railway:
 1. Create a project from this GitHub repo.
 2. Add a volume mounted at `/data`.
 3. Set variables: `DB_FILE=/data/rite-crm.db`, `ADMIN_PASSWORD=<strong password>`, `NODE_ENV=production`.
-4. Generate a domain and open it. Log in as `admin`.
+4. Generate a domain and open it. Log in as `admin` (use the admin login link under the button).
 
 The Dockerfile works on any Docker host (a ₹500–1,000/month VPS is enough for a team of 20). Mount a volume at `/data`.
 
@@ -96,13 +104,13 @@ Everything is in one file (`rite-crm.db`). From **Team → My account**, the adm
 npm test
 ```
 
-The tests cover login, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout, easy PINs refused, role changes), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin
 - `src/app.js`: all API routes and access rules
 - `src/db.js`: database schema and migrations
-- `src/auth.js`: passwords (scrypt), sessions, login rate limit
+- `src/auth.js`: passwords and PINs (scrypt), PIN rules, sessions, login rate limit
 - `public/`: the web app (plain HTML, CSS and JavaScript, no build step)
 
 ## Not in version 1

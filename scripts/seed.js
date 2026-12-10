@@ -1,8 +1,9 @@
 'use strict';
 /* Fills an EMPTY database with demo salespeople and leads so you can try the app.
    Usage: npm run seed            (refuses if there are already leads)
-   Logins created: admin / (ADMIN_PASSWORD or "admin-demo-1"), ravi / ravi-demo-1 (Mumbai),
-   priya / priya-demo-1 (Pune). The sample data lives in demo/sample-data.js. */
+   Logins created: admin / (ADMIN_PASSWORD or "admin-demo-1"); salespeople log in with mobile
+   number and PIN: Ravi 98220 00001 / 482913 (Mumbai), Priya 98220 00002 / 731846 (Pune).
+   The sample data lives in demo/sample-data.js. */
 
 const path = require('path');
 const { openDb } = require('../src/db');
@@ -27,9 +28,9 @@ async function main() {
       ? existing.id
       : db
           .prepare(
-            "INSERT INTO users (name, username, mobile, city, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, 'sales', 1, ?)"
+            "INSERT INTO users (name, username, mobile, city, password_hash, pin_hash, role, active, created_at) VALUES (?, ?, ?, ?, 'pin-only', ?, 'sales', 1, ?)"
           )
-          .run(u.name, u.username, u.mobile, u.city, await hashPassword(u.password), now).lastInsertRowid;
+          .run(u.name, u.username, u.mobile, u.city, await hashPassword(u.pin), now).lastInsertRowid;
   }
   const cityOf = Object.fromEntries(SAMPLE.users.map((u) => [u.username, u.city]));
 
@@ -115,10 +116,8 @@ async function main() {
     }
   })();
   console.log(`Demo data added to ${file}.`);
-  console.log(
-    'Logins: admin / ' + (process.env.ADMIN_PASSWORD || 'admin-demo-1') +
-      ' (if newly created), ravi / ravi-demo-1 (Mumbai), priya / priya-demo-1 (Pune)'
-  );
+  console.log('Admin login: admin / ' + (process.env.ADMIN_PASSWORD || 'admin-demo-1') + ' (if newly created)');
+  for (const u of SAMPLE.users) console.log(`${u.name} (${u.city}): mobile ${u.mobile}, PIN ${u.pin}`);
 }
 
 main().catch((e) => {

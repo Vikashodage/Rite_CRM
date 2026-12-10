@@ -7,8 +7,9 @@
   else root.RITE_SAMPLE = make();
 })(this, () => ({
   users: [
-    { username: 'ravi', name: 'Ravi Patil', password: 'ravi-demo-1', mobile: '9822000001', city: 'Mumbai' },
-    { username: 'priya', name: 'Priya Deshmukh', password: 'priya-demo-1', mobile: '9822000002', city: 'Pune' },
+    // Salespeople log in with their mobile number and PIN.
+    { username: 'ravi', name: 'Ravi Patil', pin: '482913', mobile: '9822000001', city: 'Mumbai' },
+    { username: 'priya', name: 'Priya Deshmukh', pin: '731846', mobile: '9822000002', city: 'Pune' },
   ],
   // `visits` are oldest first. The last visit's status and next step become the lead's current ones.
   // `amount` is the quotation in rupees; `reason` is why a lead said no.

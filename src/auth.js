@@ -33,6 +33,35 @@ function checkPasswordStrength(pw) {
   if (pw.length > 200) throw new HttpError(400, 'Password is too long.');
 }
 
+// Salespeople log in with their mobile number and a 6-digit PIN.
+const PIN_TRIES = 5;
+const PIN_LOCK_MINUTES = 15;
+
+/** True for PINs a stranger would try first: 111111, 123456, 654321, 121212, 123123, or the end of the mobile. */
+function weakPin(pin, mobile) {
+  const d = String(pin);
+  if (/^(\d)\1{5}$/.test(d)) return true;
+  const steps = [...d].slice(1).map((c, i) => Number(c) - Number(d[i]));
+  if (steps.every((x) => x === 1) || steps.every((x) => x === -1)) return true;
+  if (d.slice(0, 2).repeat(3) === d || d.slice(0, 3).repeat(2) === d) return true;
+  const m = String(mobile || '').replace(/\D/g, '');
+  return m.length >= 6 && m.endsWith(d);
+}
+
+function checkPin(pin, mobile) {
+  if (typeof pin !== 'string' || !/^\d{6}$/.test(pin)) throw new HttpError(400, 'PIN must be exactly 6 digits.');
+  if (weakPin(pin, mobile)) {
+    throw new HttpError(400, 'That PIN is too easy to guess. Avoid 123456, 111111, patterns like 121212, and the last digits of the mobile number.');
+  }
+}
+
+function generatePin(mobile) {
+  for (;;) {
+    const pin = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
+    if (!weakPin(pin, mobile)) return pin;
+  }
+}
+
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 function parseCookies(header) {
@@ -153,6 +182,11 @@ function createLoginLimiter({ max = 10, windowMs = 15 * 60 * 1000 } = {}) {
 }
 
 module.exports = {
+  PIN_TRIES,
+  PIN_LOCK_MINUTES,
+  weakPin,
+  checkPin,
+  generatePin,
   hashPassword,
   verifyPassword,
   checkPasswordStrength,

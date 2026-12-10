@@ -120,8 +120,8 @@
 
   // ---------- sample data (demo/sample-data.js) ----------
   const db = { users: [], leads: [], acts: [], me: null, n: { u: 0, l: 0, a: 0 } };
-  const addUser = (name, username, password, role, mobile, city) => {
-    const u = { id: ++db.n.u, name, username, password, role, mobile, city: city || null, active: 1, created_at: nowIso() };
+  const addUser = (name, username, password, role, mobile, city, pin) => {
+    const u = { id: ++db.n.u, name, username, password, pin: pin || null, fails: 0, locked: 0, role, mobile, city: city || null, active: 1, created_at: nowIso() };
     db.users.push(u);
     return u.id;
   };
@@ -143,7 +143,7 @@
     const ids = {};
     const cityOf = {};
     for (const u of S.users) {
-      ids[u.username] = addUser(u.name, u.username, u.password, 'sales', u.mobile, u.city);
+      ids[u.username] = addUser(u.name, u.username, null, 'sales', u.mobile, u.city, u.pin);
       cityOf[u.username] = u.city;
     }
     const t = today();
@@ -221,7 +221,40 @@
   };
   const history = (l) =>
     db.acts.filter((a) => a.lead_id === l.id).sort(byNew).map((a) => ({ ...a, user_name: (db.users.find((u) => u.id === a.user_id) || {}).name }));
-  const pub = (u) => ({ id: u.id, name: u.name, username: u.username, mobile: u.mobile, role: u.role, city: u.city || null, active: !!u.active, created_at: u.created_at });
+  const pub = (u) => ({
+    id: u.id, name: u.name, username: u.username, mobile: u.mobile, role: u.role, city: u.city || null, active: !!u.active,
+    has_pin: !!u.pin, pin_locked: u.locked > Date.now(), created_at: u.created_at,
+  });
+  // Same PIN rules as src/auth.js.
+  function weakPin(d, mobile) {
+    if (/^(\d)\1{5}$/.test(d)) return true;
+    const steps = [...d].slice(1).map((c, i) => Number(c) - Number(d[i]));
+    if (steps.every((x) => x === 1) || steps.every((x) => x === -1)) return true;
+    if (d.slice(0, 2).repeat(3) === d || d.slice(0, 3).repeat(2) === d) return true;
+    return String(mobile || '').replace(/\D/g, '').endsWith(d);
+  }
+  function checkPin(pin, mobile) {
+    if (typeof pin !== 'string' || !/^\d{6}$/.test(pin)) throw new E(400, 'PIN must be exactly 6 digits.');
+    if (weakPin(pin, mobile)) throw new E(400, 'That PIN is too easy to guess. Avoid 123456, 111111, patterns like 121212, and the last digits of the mobile number.');
+  }
+  function loginMobile(v, exceptId) {
+    const m = phone(v, 'Mobile');
+    const k = key10(m);
+    if (!k || k.length !== 10 || !/^[6-9]/.test(k)) throw new E(400, 'Enter their 10-digit mobile number. They log in with it.');
+    const clash = db.users.find((u) => u.id !== exceptId && u.mobile && key10(u.mobile) === k);
+    if (clash) throw new E(400, `${clash.name} already uses this mobile number.`);
+    return m;
+  }
+  function autoUsername(name) {
+    const words = name.toLowerCase().replace(/[^a-z0-9 ]+/g, '').split(/\s+/).filter(Boolean);
+    let base = words[0] || '';
+    if (base.length < 3) base = words.join('.');
+    if (base.length < 3) base = 'sales';
+    for (let n = 1; ; n++) {
+      const u = n === 1 ? base : `${base}${n}`;
+      if (!db.users.some((x) => x.username.toLowerCase() === u)) return u;
+    }
+  }
   // Date, then time (no time last), then visits before calls, then name.
   const fuSort = (a, b) => {
     if (a.next_followup_date !== b.next_followup_date) return a.next_followup_date < b.next_followup_date ? -1 : 1;
@@ -354,15 +387,42 @@
   const route = (method, pattern, fn) => routes.push([method, pattern, fn]);
 
   route('POST', /^\/login$/, (q, b) => {
+    if (b.mobile !== undefined) {
+      const k = key10(normPhone(b.mobile));
+      if (!k || !b.pin) throw new E(400, 'Enter your mobile number and PIN.');
+      const u = db.users.find((x) => x.role === 'sales' && x.mobile && key10(x.mobile) === k);
+      if (!u || !u.active || !u.pin) throw new E(401, 'Wrong mobile number or PIN.');
+      const locked = () => new E(429, `Too many wrong PINs. Try again in ${Math.max(1, Math.ceil((u.locked - Date.now()) / 60000))} minutes, or ask your admin to reset your PIN.`);
+      if (u.locked > Date.now()) throw locked();
+      if (u.pin !== String(b.pin)) {
+        if (++u.fails >= 5) { u.fails = 0; u.locked = Date.now() + 15 * 60000; throw locked(); }
+        throw new E(401, 'Wrong mobile number or PIN.');
+      }
+      u.fails = 0;
+      u.locked = 0;
+      db.me = u.id;
+      return { user: pub(u) };
+    }
     const u = db.users.find((x) => x.username.toLowerCase() === String(b.username || '').trim().toLowerCase());
-    if (!u || !u.active || u.password !== b.password) throw new E(401, 'Wrong username or password.');
+    if (!u || !u.active || !u.password || u.password !== b.password) throw new E(401, 'Wrong username or password.');
+    if (u.role !== 'admin') throw new E(403, 'Salespeople log in with their mobile number and PIN. Ask your admin for your PIN.');
     db.me = u.id;
     return { user: pub(u) };
   });
   route('POST', /^\/logout$/, () => { db.me = null; return { ok: true }; });
   route('GET', /^\/me$/, () => ({ user: pub(me()), config: { today: today(), timezone: TZ, country_code: CC } }));
+  route('POST', /^\/me\/pin$/, (q, b) => {
+    const u = me();
+    if (u.role !== 'sales') throw new E(400, 'Admins log in with a password. Change it under Change password.');
+    if (!u.pin || b.current !== u.pin) throw new E(400, 'Current PIN is wrong.');
+    checkPin(b.next, u.mobile);
+    if (b.next === b.current) throw new E(400, 'Pick a PIN different from the current one.');
+    u.pin = b.next;
+    return { ok: true };
+  });
   route('POST', /^\/me\/password$/, (q, b) => {
     const u = me();
+    if (u.role !== 'admin') throw new E(400, 'You log in with a PIN. Change it under Change PIN.');
     if (b.current !== u.password) throw new E(400, 'Current password is wrong.');
     if (!b.next || b.next.length < 8) throw new E(400, 'Password must be at least 8 characters.');
     u.password = b.next;
@@ -635,15 +695,25 @@
   route('POST', /^\/users$/, (q, b) => {
     admin();
     const name = str(b.name, 100);
-    const username = str(b.username, 40);
     if (!name) throw new E(400, 'Name is required.');
-    if (!username || !/^[a-zA-Z0-9._-]{3,40}$/.test(username)) throw new E(400, 'Username: 3–40 letters, numbers, dots, dashes or underscores.');
-    if (db.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) throw new E(400, 'That username is taken.');
     const role = b.role === 'admin' ? 'admin' : 'sales';
+    let username = str(b.username, 40);
+    if (username || role === 'admin') {
+      if (!username || !/^[a-zA-Z0-9._-]{3,40}$/.test(username)) throw new E(400, 'Username: 3–40 letters, numbers, dots, dashes or underscores.');
+      if (db.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) throw new E(400, 'That username is taken.');
+    }
     const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
-    if (role === 'sales' && !city) throw new E(400, 'Choose the city this salesperson works in.');
-    if (!b.password || b.password.length < 8) throw new E(400, 'Password must be at least 8 characters.');
-    const id = addUser(name, username, b.password, role, phone(b.mobile, 'Mobile'), city);
+    let id;
+    if (role === 'sales') {
+      const mobile = loginMobile(b.mobile);
+      if (!city) throw new E(400, 'Choose the city this salesperson works in.');
+      checkPin(b.pin, mobile);
+      id = addUser(name, username || autoUsername(name), null, role, mobile, city, b.pin);
+    } else {
+      const mobile = b.mobile ? loginMobile(b.mobile) : null;
+      if (!b.password || b.password.length < 8) throw new E(400, 'Password must be at least 8 characters.');
+      id = addUser(name, username, b.password, role, mobile, city, null);
+    }
     return { user: pub(db.users.find((u) => u.id === id)) };
   });
   route('PATCH', /^\/users\/(\d+)$/, (q, b, id) => {
@@ -651,19 +721,39 @@
     const u = db.users.find((x) => x.id === Number(id));
     if (!u) throw new E(404, 'User not found.');
     if (u.id === a.id && (b.active === false || b.role === 'sales')) throw new E(400, "You can't deactivate or demote your own account.");
+    const role = b.role !== undefined ? (b.role === 'admin' ? 'admin' : 'sales') : u.role;
+    const c = {};
+    if (b.mobile !== undefined) c.mobile = role === 'sales' || b.mobile ? loginMobile(b.mobile, u.id) : null;
+    const mobile = c.mobile !== undefined ? c.mobile : u.mobile;
     if (b.city !== undefined) {
-      const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
-      if (!city && (b.role || u.role) === 'sales') throw new E(400, 'A salesperson needs a city.');
-      u.city = city || null;
+      c.city = snapPlace({ city: clean(str(b.city, 80)) }).city || null;
+      if (!c.city && role === 'sales') throw new E(400, 'A salesperson needs a city.');
     }
-    if (b.name !== undefined) u.name = str(b.name, 100) || u.name;
-    if (b.mobile !== undefined) u.mobile = phone(b.mobile, 'Mobile');
-    if (b.role !== undefined) u.role = b.role === 'admin' ? 'admin' : 'sales';
-    if (b.active !== undefined) u.active = b.active ? 1 : 0;
     if (b.password !== undefined) {
+      if (role !== 'admin') throw new E(400, 'Salespeople log in with a PIN, not a password.');
       if (!b.password || b.password.length < 8) throw new E(400, 'Password must be at least 8 characters.');
-      u.password = b.password;
+      c.password = b.password;
     }
+    if (b.pin !== undefined) {
+      if (role !== 'sales') throw new E(400, 'Admins log in with a password, not a PIN.');
+      checkPin(b.pin, mobile);
+      Object.assign(c, { pin: b.pin, fails: 0, locked: 0 });
+    }
+    if (role !== u.role) {
+      if (role === 'admin') {
+        if (!c.password) throw new E(400, 'Set a password for their admin login.');
+        c.pin = null;
+      } else {
+        if (!(c.city !== undefined ? c.city : u.city)) throw new E(400, 'A salesperson needs a city.');
+        if (c.mobile === undefined) loginMobile(u.mobile, u.id);
+        if (!c.pin) throw new E(400, 'Set a PIN for their mobile login.');
+        c.password = null;
+      }
+      c.role = role;
+    }
+    if (b.name !== undefined) c.name = str(b.name, 100) || u.name;
+    if (b.active !== undefined) c.active = b.active ? 1 : 0;
+    Object.assign(u, c);
     return { user: pub(u) };
   });
   route('POST', /^\/users\/(\d+)\/reassign$/, (q, b, id) => {
@@ -727,15 +817,25 @@
       '<p><strong>Preview with sample data.</strong> Pick who to log in as. Changes stay in this tab only and reset when you reload.</p>' +
       '<div class="demo-btns"><button type="button" class="btn secondary" data-as="admin">Admin (you)</button>' +
       '<button type="button" class="btn secondary" data-as="ravi">Ravi, salesperson (Mumbai)</button></div>' +
-      '<p class="small muted">Admin password: admin-demo-1. Ravi: ravi-demo-1. Priya (Pune): priya-demo-1. To switch, log out from My account (admin) or Me (salesperson).</p>';
-    box.querySelectorAll('[data-as]').forEach((b) =>
-      b.addEventListener('click', () => {
-        const who = b.dataset.as;
-        card.querySelector('[name=username]').value = who;
-        card.querySelector('[name=password]').value = `${who}-demo-1`;
-        card.requestSubmit();
-      })
-    );
+      '<p class="small muted">Salespeople: Ravi, mobile 98220 00001, PIN 482913. Priya (Pune), mobile 98220 00002, PIN 731846. ' +
+      'Admin: tap "Admin? Log in with username and password", then admin / admin-demo-1. To switch, log out from My account (admin) or Me (salesperson).</p>';
+    const fill = (who) => {
+      const asAdmin = who === 'admin';
+      let c = document.querySelector('.login-card');
+      if (!!c.querySelector('[name=username]') !== asAdmin) {
+        c.querySelector('#switch-login').click();
+        c = document.querySelector('.login-card');
+      }
+      if (asAdmin) {
+        c.querySelector('[name=username]').value = 'admin';
+        c.querySelector('[name=password]').value = 'admin-demo-1';
+      } else {
+        c.querySelector('[name=mobile]').value = '98220 00001';
+        c.querySelector('[name=pin]').value = '482913';
+      }
+      c.requestSubmit();
+    };
+    box.querySelectorAll('[data-as]').forEach((b) => b.addEventListener('click', () => fill(b.dataset.as)));
     card.appendChild(box);
   }
   new MutationObserver(addLoginHint).observe(document.documentElement, { childList: true, subtree: true });

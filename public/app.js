@@ -398,7 +398,10 @@
       box = document.createElement('div');
       box.className = 'error-box';
       box.setAttribute('role', 'alert');
-      form.prepend(box);
+      // On the login card, keep the heading first.
+      const intro = form.classList.contains('login-card') && qs('p', form);
+      if (intro) intro.after(box);
+      else form.prepend(box);
     }
     box.textContent = err.message || String(err);
     box.scrollIntoView({ block: 'center' });
@@ -639,24 +642,32 @@
   // ------------------------------------------------------------------
   // Login
   // ------------------------------------------------------------------
-  function renderLogin() {
+  // Salespeople log in with mobile number + PIN; the admin with username + password.
+  function renderLogin(mode) {
+    const asAdmin = mode === 'admin';
     $app.className = '';
     $app.innerHTML = toHtml(html`
       <div class="login">
         <form class="login-card" id="login" novalidate>
           <h1>Rite CRM</h1>
-          <p>Log in to see today's visits and calls.</p>
-          ${field('Username', html`<input class="input" name="username" autocomplete="username" autocapitalize="none" required>`)}
-          ${field('Password', html`<input class="input" type="password" name="password" autocomplete="current-password" required>`)}
+          <p>${asAdmin ? 'Admin login.' : 'Log in with your mobile number and PIN.'}</p>
+          ${asAdmin
+            ? html`${field('Username', html`<input class="input" name="username" autocomplete="username" autocapitalize="none" required>`)}
+              ${field('Password', html`<input class="input" type="password" name="password" autocomplete="current-password" required>`)}`
+            : html`${field('Mobile number', html`<input class="input" type="tel" name="mobile" autocomplete="username" maxlength="20" placeholder="98765 43210" required>`)}
+              ${field('PIN', html`<input class="input pin-input" type="password" name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="current-password" required>`, { hint: 'Forgot your PIN? Ask your admin to reset it.' })}`}
           <button class="btn block" type="submit">Log in</button>
+          <button class="linkish login-switch" type="button" id="switch-login">${asAdmin ? 'Salesperson? Log in with mobile number and PIN' : 'Admin? Log in with username and password'}</button>
         </form>
       </div>`);
     const form = qs('#login');
-    form.elements.username.focus();
+    form.elements[asAdmin ? 'username' : 'mobile'].focus();
+    on('#switch-login', 'click', () => renderLogin(asAdmin ? '' : 'admin'));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const d = formData(form);
-      if (!d.username || !d.password) return showError(form, new Error('Enter your username and password.'));
+      if (asAdmin && (!d.username || !d.password)) return showError(form, new Error('Enter your username and password.'));
+      if (!asAdmin && (!d.mobile || !/^\d{6}$/.test(d.pin || ''))) return showError(form, new Error('Enter your mobile number and your 6-digit PIN.'));
       const btn = qs('button[type="submit"]', form);
       btn.disabled = true;
       try {
@@ -1419,6 +1430,29 @@
       crypto.getRandomValues(a);
       return 'rite-' + [...a].map((b) => (b % 36).toString(36)).join('');
     };
+    // Same rule as the server: no 111111, 123456, 121212, 123123 or end of the mobile.
+    const weakPin = (d, mobile) => {
+      if (/^(\d)\1{5}$/.test(d)) return true;
+      const steps = [...d].slice(1).map((c, i) => Number(c) - Number(d[i]));
+      if (steps.every((x) => x === 1) || steps.every((x) => x === -1)) return true;
+      if (d.slice(0, 2).repeat(3) === d || d.slice(0, 3).repeat(2) === d) return true;
+      return String(mobile || '').replace(/\D/g, '').endsWith(d);
+    };
+    const genPin = (mobile) => {
+      for (;;) {
+        const a = new Uint32Array(1);
+        crypto.getRandomValues(a);
+        const pin = String(a[0] % 1e6).padStart(6, '0');
+        if (!weakPin(pin, mobile)) return pin;
+      }
+    };
+    // Login details for a salesperson, with a button to send them on WhatsApp.
+    const pinNotice = (lead, user, pin) => {
+      const site = /^https?:/.test(location.protocol) && location.origin !== 'null' ? `Open ${location.origin} on your phone.\n` : '';
+      const msg = `Rite CRM login\n${site}Mobile number: ${fmtPhone(user.mobile)}\nPIN: ${pin}\nYou can change the PIN from the Me page.`;
+      return html`${lead} Login: mobile ${fmtPhone(user.mobile)}, PIN <strong class="pin-show">${pin}</strong>.
+        <a class="btn small secondary wa-send" href="${waHref(user.mobile)}?text=${encodeURIComponent(msg)}" target="_blank" rel="noopener">${I.chat('icon sm')} Send on WhatsApp</a>`;
+    };
 
     shell({
       title: 'Team',
@@ -1429,13 +1463,16 @@
         <details class="panel" ${new Raw(users.length <= 1 ? 'open' : '')}><summary>Add a salesperson</summary><div class="inner">
           <form id="add-user" novalidate>
             ${field('Full name', html`<input class="input" name="name" required maxlength="100" autocomplete="off">`, { required: true })}
-            <div class="row-2">
-              ${field('Username', html`<input class="input" name="username" required maxlength="40" autocapitalize="none" autocomplete="off" placeholder="e.g. ravi">`, { required: true })}
-              ${field('Mobile', html`<input class="input" type="tel" name="mobile" maxlength="20" autocomplete="off">`)}
-            </div>
-            ${field('City they work in', html`<input class="input" name="city" list="dl-team-cities" maxlength="80" autocomplete="off" placeholder="e.g. Mumbai">`, { required: true, hint: 'Every lead they add goes under this city. They only type the area.' })}
-            ${field('Starting password', html`<input class="input" name="password" required minlength="8" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Share it with them. They can change it from the Me page.' })}
             <div class="field"><span class="label">Access</span>${seg('role', [['sales', 'Salesperson: sees only their own leads'], ['admin', 'Admin: sees everyone']], 'sales')}</div>
+            ${field('Mobile number', html`<input class="input input-mid" type="tel" name="mobile" maxlength="20" autocomplete="off" placeholder="98765 43210">`, { required: true, hint: 'They log in with this number. It must be theirs alone.' })}
+            <div data-for-role="sales">
+              ${field('City they work in', html`<input class="input" name="city" list="dl-team-cities" maxlength="80" autocomplete="off" placeholder="e.g. Mumbai">`, { required: true, hint: 'Every lead they add goes under this city. They only type the area.' })}
+              ${field('PIN', html`<input class="input input-short pin-input" name="pin" inputmode="numeric" maxlength="6" value="${genPin()}" autocomplete="off">`, { required: true, hint: '6 digits. You can send it to them on WhatsApp after adding. They can change it from the Me page.' })}
+            </div>
+            <div data-for-role="admin" hidden>
+              ${field('Username', html`<input class="input" name="username" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="e.g. suresh">`, { required: true })}
+              ${field('Password', html`<input class="input" name="password" minlength="8" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Admins log in with username and password, because they can see every lead. Share it with them; they can change it from My account.' })}
+            </div>
             <div class="field"><button class="btn" type="submit">Add person</button></div>
           </form>
           <datalist id="dl-team-cities">${cities.map((c) => html`<option value="${c}">`)}</datalist>
@@ -1445,8 +1482,10 @@
           ${users.map((u) => html`<li class="ledger-row no-stamp">
             <details class="user-details">
               <summary class="user-row"><span class="who"><strong>${u.name}${u.id === state.user.id ? ' (you)' : ''}</strong>
-                <span class="small muted">${u.city ? `${u.city}, ` : ''}${u.username}${u.mobile ? `, ${fmtPhone(u.mobile)}` : ''}, ${plural(u.lead_count, 'lead')}</span></span>
+                <span class="small muted">${u.city ? `${u.city}, ` : ''}${u.role === 'admin' ? `username ${u.username}` : fmtPhone(u.mobile) || 'no mobile'}, ${plural(u.lead_count, 'lead')}</span></span>
                 ${u.role === 'sales' && !u.city ? html`<span class="tag off">No city</span>` : ''}
+                ${u.role === 'sales' && u.active && !u.has_pin ? html`<span class="tag off">No PIN</span>` : ''}
+                ${u.role === 'sales' && u.pin_locked ? html`<span class="tag late">Locked</span>` : ''}
                 ${u.role === 'admin' ? html`<span class="tag">Admin</span>` : ''}${u.active ? '' : html`<span class="tag off">Inactive</span>`}
                 <span class="manage">Manage</span>
               </summary>
@@ -1455,19 +1494,28 @@
                 <div class="row-2"><input class="input" name="city" list="dl-team-cities" maxlength="80" autocomplete="off" value="${u.city || ''}" placeholder="e.g. Mumbai"><button class="btn secondary" type="submit">Save city</button></div>
                 <span class="hint">Their new leads go under this city. Leads they already added keep their old city.</span>
               </form>
+              <form class="field" data-mobile-for="${u.id}">
+                <span class="label">Mobile number${u.role === 'admin' ? ' (optional for admins)' : ''}</span>
+                <div class="row-2"><input class="input" type="tel" name="mobile" maxlength="20" autocomplete="off" value="${u.mobile ? fmtPhone(u.mobile) : ''}"><button class="btn secondary" type="submit">Save mobile</button></div>
+                ${u.role === 'sales' ? html`<span class="hint">They log in with this number. Change it when they change phones.</span>` : ''}
+              </form>
               ${u.id === state.user.id ? html`<p class="small muted">Change your own password from My account.</p>` : html`
-              <form class="field" data-reset="${u.id}">
+              ${u.role === 'sales' ? html`<form class="field" data-reset-pin="${u.id}">
+                <span class="label">New PIN for ${u.name}</span>
+                <div class="row-2"><input class="input pin-input" name="pin" inputmode="numeric" maxlength="6" value="${genPin(u.mobile)}" autocomplete="off"><button class="btn secondary" type="submit">${u.has_pin ? 'Reset PIN' : 'Set PIN'}</button></div>
+                <span class="hint">${u.pin_locked ? 'Locked after too many wrong PINs. A new PIN unlocks it. ' : ''}They'll be signed out and need this PIN to log in.</span>
+              </form>` : html`<form class="field" data-reset="${u.id}">
                 <span class="label">New password for ${u.name}</span>
                 <div class="row-2"><input class="input" name="password" minlength="8" value="${genPw()}" autocomplete="off"><button class="btn secondary" type="submit">Reset password</button></div>
                 <span class="hint">They'll be signed out and need this password to log in.</span>
-              </form>
+              </form>`}
               ${u.lead_count ? html`<form class="field" data-move="${u.id}">
                 <span class="label">Move all ${plural(u.lead_count, 'lead')} to</span>
                 <div class="row-2"><select class="input" name="to">${active.filter((x) => x.id !== u.id).map((x) => html`<option value="${x.id}">${x.name}</option>`)}</select><button class="btn secondary" type="submit">Move leads</button></div>
               </form>` : ''}
               <div class="field btn-row">
                 <button class="btn ${u.active ? 'danger' : 'secondary'}" type="button" data-toggle="${u.id}" data-active="${u.active ? '1' : ''}">${u.active ? 'Deactivate' : 'Activate'}</button>
-                <button class="btn secondary" type="button" data-role="${u.id}" data-is-admin="${u.role === 'admin' ? '1' : ''}" data-has-city="${u.city ? '1' : ''}">${u.role === 'admin' ? 'Make salesperson' : 'Make admin'}</button>
+                <button class="btn secondary" type="button" data-role="${u.id}" data-is-admin="${u.role === 'admin' ? '1' : ''}" data-has-city="${u.city ? '1' : ''}" data-mobile="${u.mobile || ''}" data-name="${u.name}" data-username="${u.username}">${u.role === 'admin' ? 'Make salesperson' : 'Make admin'}</button>
               </div>
               ${u.active ? html`<span class="hint">Deactivating signs them out at once. Their leads stay; move them to someone else.</span>` : ''}`}
             </details>
@@ -1477,17 +1525,56 @@
 
     const refreshMeta = async () => { state.meta = await api('GET', '/meta'); };
 
+    const addForm = qs('#add-user');
+    if (addForm) {
+      const showRole = () => {
+        const role = (qs('[name=role]:checked', addForm) || {}).value || 'sales';
+        qsa('[data-for-role]', addForm).forEach((el) => { el.hidden = el.dataset.forRole !== role; });
+        const hint = qs('[name=mobile]', addForm).closest('.field').querySelector('.hint');
+        if (hint) hint.textContent = role === 'admin' ? 'Optional for admins.' : 'They log in with this number. It must be theirs alone.';
+      };
+      addForm.addEventListener('change', showRole);
+      showRole();
+    }
     on('#add-user', 'submit', async (e) => {
       e.preventDefault();
       const form = e.target;
       const d = formData(form);
-      if (!d.name || !d.username || !d.password) return showError(form, new Error('Fill in name, username and password.'));
-      if (d.role !== 'admin' && !d.city) return showError(form, new Error('Choose the city this salesperson works in.'));
+      const asAdmin = d.role === 'admin';
+      const missing = [];
+      if (!d.name) missing.push('their name');
+      if (!asAdmin && !d.mobile) missing.push('their mobile number');
+      if (!asAdmin && !d.city) missing.push('the city they work in');
+      if (!asAdmin && !/^\d{6}$/.test(d.pin || '')) missing.push('a 6-digit PIN');
+      if (asAdmin && (!d.username || !d.password)) missing.push('a username and password');
+      if (missing.length) return showError(form, new Error(`Please add ${missing.join(', ')}.`));
+      const body = asAdmin
+        ? { name: d.name, role: 'admin', username: d.username, password: d.password, mobile: d.mobile, city: d.city }
+        : { name: d.name, role: 'sales', mobile: d.mobile, city: d.city, pin: d.pin };
       try {
-        const { user } = await api('POST', '/users', d);
+        const { user } = await api('POST', '/users', body);
         await refreshMeta();
-        viewTeam(`${user.name} added${user.city ? ` for ${user.city}` : ''}. Send them these login details: username ${d.username}, password ${d.password}. Open this app's address on their phone to log in.`);
+        viewTeam(asAdmin
+          ? `${user.name} added as admin. Login: username ${user.username}, password ${d.password}.`
+          : pinNotice(`${user.name} added for ${user.city}.`, user, d.pin));
       } catch (err) { showError(form, err); }
+    });
+    on('[data-mobile-for]', 'submit', async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api('PATCH', `/users/${e.target.dataset.mobileFor}`, { mobile: e.target.elements.mobile.value.trim() });
+        toast(r.user.mobile ? `Mobile set to ${fmtPhone(r.user.mobile)}` : 'Mobile cleared');
+        viewTeam();
+      } catch (err) { toast(err.message); }
+    });
+    on('[data-reset-pin]', 'submit', async (e) => {
+      e.preventDefault();
+      const pin = e.target.elements.pin.value.trim();
+      if (!/^\d{6}$/.test(pin)) return toast('The PIN must be exactly 6 digits.');
+      try {
+        const { user } = await api('PATCH', `/users/${e.target.dataset.resetPin}`, { pin });
+        viewTeam(pinNotice(`New PIN set for ${user.name}.`, user, pin));
+      } catch (err) { toast(err.message); }
     });
     on('[data-city-for]', 'submit', async (e) => {
       e.preventDefault();
@@ -1530,16 +1617,20 @@
         viewTeam();
       } catch (err) { toast(err.message); }
     });
+    // An admin logs in with a password and a salesperson with a PIN, so a new one is set with the change.
     on('[data-role]', 'click', async (e) => {
       const b = e.currentTarget;
       const toAdmin = !b.dataset.isAdmin;
       if (!toAdmin && !b.dataset.hasCity) return toast('Set their city first, then make them a salesperson.');
-      if (toAdmin && !confirm('Make this person an admin? Admins can see every lead and manage the team.')) return;
+      if (!toAdmin && !b.dataset.mobile) return toast('Add their mobile number first, then make them a salesperson.');
+      if (toAdmin && !confirm(`Make ${b.dataset.name} an admin? Admins can see every lead and manage the team. They will log in with a username and a new password instead of their PIN.`)) return;
+      const secret = toAdmin ? { password: genPw() } : { pin: genPin(b.dataset.mobile) };
       try {
-        await api('PATCH', `/users/${b.dataset.role}`, { role: toAdmin ? 'admin' : 'sales' });
+        const { user } = await api('PATCH', `/users/${b.dataset.role}`, { role: toAdmin ? 'admin' : 'sales', ...secret });
         await refreshMeta();
-        toast('Access updated');
-        viewTeam();
+        viewTeam(toAdmin
+          ? `${user.name} is now an admin. Login: username ${user.username}, password ${secret.password}.`
+          : pinNotice(`${user.name} is now a salesperson.`, user, secret.pin));
       } catch (err) { toast(err.message); }
     });
   }
@@ -1556,7 +1647,7 @@
       body: html`
         <div class="lead-head">
           <h2>${u.name}</h2>
-          <p class="where">Username: ${u.username}.${u.city ? ` City: ${u.city}.` : ''} ${u.role === 'admin' ? 'Admin: you can see every lead.' : 'You see only the leads you added or were given.'}</p>
+          <p class="where">${u.role === 'admin' ? `Username: ${u.username}.` : `Mobile: ${fmtPhone(u.mobile)}.`}${u.city ? ` City: ${u.city}.` : ''} ${u.role === 'admin' ? 'Admin: you can see every lead.' : 'You see only the leads you added or were given.'}</p>
           ${u.role !== 'admin' && u.city ? html`<p class="small muted">Your city is set by your admin. Ask them if you move to another city.</p>` : ''}
         </div>
         ${isAdmin() ? html`<h2 class="section-head"><span>Data</span></h2>
@@ -1565,18 +1656,37 @@
             <a class="btn secondary" href="/api/backup" download>Download full backup</a>
           </div>
           <p class="pad small muted">Download a backup every week and keep it somewhere safe, like Google Drive.</p>` : ''}
-        <details class="panel"><summary>Change password</summary><div class="inner">
+        ${u.role === 'admin' ? html`<details class="panel"><summary>Change password</summary><div class="inner">
           <form id="pw" novalidate>
             ${field('Current password', html`<input class="input" type="password" name="current" autocomplete="current-password" required>`)}
             ${field('New password', html`<input class="input" type="password" name="next" autocomplete="new-password" minlength="8" required>`, { hint: 'At least 8 characters.' })}
             <div class="field"><button class="btn" type="submit">Change password</button></div>
           </form>
-        </div></details>
+        </div></details>` : html`<details class="panel"><summary>Change PIN</summary><div class="inner">
+          <form id="pin" novalidate>
+            ${field('Current PIN', html`<input class="input input-short pin-input" type="password" name="current" inputmode="numeric" maxlength="6" autocomplete="current-password" required>`)}
+            ${field('New PIN', html`<input class="input input-short pin-input" type="password" name="next" inputmode="numeric" maxlength="6" autocomplete="new-password" required>`, { hint: '6 digits. Not 123456, 111111, a pattern like 121212, or the end of your mobile number.' })}
+            <div class="field"><button class="btn" type="submit">Change PIN</button></div>
+          </form>
+        </div></details>`}
         <details class="panel"><summary>Put Rite CRM on your home screen</summary><div class="inner small">
           <p><strong>Android (Chrome):</strong> tap the ⋮ menu, then "Add to Home screen" or "Install app".</p>
           <p><strong>iPhone (Safari):</strong> tap the Share button, then "Add to Home Screen".</p>
         </div></details>
         <div class="detail-actions"><button class="btn danger" type="button" id="logout">Log out</button></div>`,
+    });
+    on('#pin', 'submit', async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      const d = formData(form);
+      if (!/^\d{6}$/.test(d.current || '') || !/^\d{6}$/.test(d.next || '')) return showError(form, new Error('Both PINs are 6 digits.'));
+      try {
+        await api('POST', '/me/pin', d);
+        form.reset();
+        const box = qs('.error-box', form);
+        if (box) box.remove();
+        toast('PIN changed. Other devices are signed out.');
+      } catch (err) { showError(form, err); }
     });
     on('#pw', 'submit', async (e) => {
       e.preventDefault();
@@ -1585,17 +1695,20 @@
       try {
         await api('POST', '/me/password', d);
         form.reset();
+        const box = qs('.error-box', form);
+        if (box) box.remove();
         toast('Password changed. Other devices are signed out.');
       } catch (err) { showError(form, err); }
     });
     on('#logout', 'click', async () => {
+      const wasAdmin = isAdmin();
       try { await api('POST', '/logout'); } catch { /* ignore */ }
       state.user = null;
       // Don't leave this person's half-typed entries on a shared phone.
       Object.keys(localStorage).filter((k) => k.startsWith('rite.')).forEach((k) => localStorage.removeItem(k));
       // The next person to log in starts on Home, not on this account page.
       try { history.replaceState(null, '', '#/'); } catch { /* ignore */ }
-      renderLogin();
+      renderLogin(wasAdmin ? 'admin' : '');
     });
   }
 
