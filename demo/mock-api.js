@@ -94,6 +94,17 @@
   const TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
   const PHONES = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
   const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const LOST_REASONS = ['Price too high', 'Using another provider', 'Happy with manual / register', 'Too small', 'Not needed now', 'Owner not interested'];
+  function amount(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(String(v).replace(/[₹,\s]/g, ''));
+    if (!Number.isInteger(n) || n < 1 || n > 100000000) throw new E(400, 'Quotation amount must be whole rupees, like 45000.');
+    return n;
+  }
+  function checkStage(status, f, lead = {}) {
+    if (status === 'quotation_sent' && !(f.quote_amount || lead.quote_amount)) throw new E(400, 'Enter the quotation amount.');
+    if (status === 'not_interested' && !(f.lost_reason || lead.lost_reason)) throw new E(400, 'Choose why they are not interested.');
+  }
   const clean = (v) => (v ? v.replace(/\s+/g, ' ') : v);
   const same = (a, b) => (a || '').toLowerCase() === (b || '').toLowerCase();
   const prettyTime = (t) => {
@@ -116,7 +127,7 @@
       area: null, sub_area: null, address: null, latitude: null, longitude: null, owner_name: null, owner_mobile: null,
       manager_name: null, manager_mobile: null, staff_name: null, staff_mobile: null, business_mobile: null,
       next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null,
-      last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
+      quote_amount: null, lost_reason: null, last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
       ...v,
     };
   }
@@ -146,12 +157,15 @@
         city: cityOf[s.by], area: s.area, sub_area: s.sub_area, address: s.address || null,
         ...pair('owner'), ...pair('manager'), ...pair('staff'), business_mobile: s.business || null,
         ...fu(last), last_contact_date: addDays(t, last.ago), created_by: owner, created_date: addDays(t, first.ago),
+        quote_amount: s.visits.reduce((a, v) => v.amount || a, null),
+        lost_reason: last.status === 'not_interested' ? last.reason || null : null,
       });
       db.leads.push(l);
       for (const v of s.visits) {
         db.acts.push({
           id: ++db.n.a, lead_id: l.id, user_id: owner, kind: v.kind, date: addDays(t, v.ago), met_with: v.met,
           met_name: s[v.met] ? s[v.met][0] : null, comment: v.said, status_after: v.status, ...fu(v),
+          quote_amount: v.amount || null, lost_reason: v.reason || null,
           latitude: null, longitude: null, created_at: nowIso(),
         });
       }
@@ -256,6 +270,8 @@
       set(`${r}_mobile`, (v) => phone(v, `${r[0].toUpperCase()}${r.slice(1)} mobile`));
     }
     set('business_mobile', (v) => phone(v, 'Business number'));
+    set('quote_amount', amount);
+    set('lost_reason', (v) => clean(str(v, 200)));
     if ((!partial || has('business_name')) && !o.business_name) throw new E(400, 'Business name is required.');
     return o;
   }
@@ -283,11 +299,15 @@
     if (b.status && !STATUSES.includes(b.status)) throw new E(400, 'Unknown status.');
     return {
       kind, date, met_with: b.met_with || null, met_name: str(b.met_name, 100), comment, status_after: b.status || null,
+      quote_amount: amount(b.quote_amount), lost_reason: b.status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null,
       ...parseFu(b, t), latitude: b.latitude ? Number(b.latitude) : null, longitude: b.longitude ? Number(b.longitude) : null,
     };
   }
   function record(l, userId, a) {
-    db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), ...a });
+    db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), quote_amount: null, lost_reason: null, ...a });
+    if (a.quote_amount) l.quote_amount = a.quote_amount;
+    if (a.status_after === 'not_interested') l.lost_reason = a.lost_reason || l.lost_reason;
+    else if (a.status_after) l.lost_reason = null;
     l.next_followup_date = a.next_followup_date;
     l.next_followup_time = a.next_followup_time;
     l.next_followup_type = a.next_followup_type;
@@ -364,7 +384,7 @@
       : [...new Set([myCity, ...mine.map((l) => l.city)].filter(Boolean))];
     const last = db.leads.filter((l) => l.created_by === u.id && l.area).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id))[0];
     const o = {
-      statuses: STATUSES, business_types: TYPES, other_types: otherTypes, cities, areas, sub_areas: subAreas,
+      statuses: STATUSES, business_types: TYPES, other_types: otherTypes, lost_reasons: LOST_REASONS, cities, areas, sub_areas: subAreas,
       me: { city: myCity, last_city: last ? last.city : null, last_area: last ? last.area : null },
     };
     if (isAdmin) o.users = db.users.map((x) => ({ id: x.id, name: x.name, role: x.role, city: x.city, active: !!x.active }));
@@ -399,6 +419,7 @@
       recent: (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : b.id - a.id),
       followup: (a, b) => (!fd(a) && !fd(b) ? a.business_name.localeCompare(b.business_name) : !fd(a) ? 1 : !fd(b) ? -1 : fuSort(a, b)),
       outlets: (a, b) => (a.outlets == null) - (b.outlets == null) || (b.outlets || 0) - (a.outlets || 0) || a.business_name.localeCompare(b.business_name),
+      amount: (a, b) => (a.quote_amount == null) - (b.quote_amount == null) || (b.quote_amount || 0) - (a.quote_amount || 0) || a.business_name.localeCompare(b.business_name),
       name: (a, b) => a.business_name.localeCompare(b.business_name),
       created: (a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id),
     };
@@ -427,6 +448,9 @@
     data.city = cityFor(u, owner, data.city);
     snapPlace(data);
     const visit = b.visit ? parseAct(b.visit, t) : null;
+    if (visit) checkStage(visit.status_after, visit, data);
+    else checkStage(data.status, data);
+    if (data.status !== 'not_interested') data.lost_reason = null;
     const l = blankLead({ ...data, owner_id: owner, created_by: u.id, created_date: t });
     db.leads.push(l);
     if (visit) record(l, u.id, visit);
@@ -447,6 +471,9 @@
     if (u.role !== 'admin' && u.city) delete c.city;
     if (c.area && c.city === undefined) c.city = l.city;
     snapPlace(c);
+    const st = c.status || l.status;
+    checkStage(st, { ...l, ...c });
+    if (st !== 'not_interested') c.lost_reason = null;
     onePhone({ ...l, ...c });
     Object.assign(l, c, { updated_at: nowIso() });
     return { lead: out(l) };
@@ -461,7 +488,9 @@
   route('POST', /^\/leads\/(\d+)\/interactions$/, (q, b, id) => {
     const u = me();
     const l = getLead(id);
-    record(l, u.id, parseAct(b, today()));
+    const a = parseAct(b, today());
+    checkStage(a.status_after, a, l);
+    record(l, u.id, a);
     return { lead: out(l), interactions: history(l) };
   });
   route('POST', /^\/leads\/(\d+)\/followup$/, (q, b, id) => {
@@ -489,10 +518,21 @@
       if (f && f >= addDays(t, 2) && f <= addDays(t, 7)) counts[f] = (counts[f] || 0) + 1;
     }
     const pipeline = Object.fromEntries(STATUSES.map((s) => [s, leads.filter((l) => l.status === s).length]));
+    const pipelineValue = Object.fromEntries(STATUSES.map((s) => [s, leads.filter((l) => l.status === s).reduce((a, l) => a + (l.quote_amount || 0), 0)]));
+    const reasonCount = new Map();
+    for (const l of leads.filter((x) => x.status === 'not_interested')) {
+      const r = l.lost_reason || 'No reason given';
+      const e = reasonCount.get(r.toLowerCase()) || { reason: r, n: 0 };
+      e.n++;
+      reasonCount.set(r.toLowerCase(), e);
+    }
+    const lostReasons = [...reasonCount.values()].sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason));
     const o = {
       today: t,
       tomorrow: tom,
       pipeline,
+      pipeline_value: pipelineValue,
+      lost_reasons: lostReasons,
       overdue: list((d) => d < t),
       due_today: list((d) => d === t),
       due_tomorrow: list((d) => d === tom),

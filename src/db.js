@@ -133,6 +133,15 @@ const MIGRATIONS = [
   CREATE INDEX leads_created ON leads(created_date);
   CREATE INDEX leads_city_area ON leads(city, area);
   `,
+
+  // v3: quotation amount (whole rupees) and why a lead said no. Both are also
+  // kept on each visit so the history shows when a price changed.
+  `
+  ALTER TABLE leads ADD COLUMN quote_amount INTEGER;
+  ALTER TABLE leads ADD COLUMN lost_reason TEXT;
+  ALTER TABLE interactions ADD COLUMN quote_amount INTEGER;
+  ALTER TABLE interactions ADD COLUMN lost_reason TEXT;
+  `,
 ];
 
 function openDb(file) {

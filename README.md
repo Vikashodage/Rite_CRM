@@ -9,6 +9,8 @@ Works in any phone browser and can be added to the home screen like an app. One 
 **For each lead (business)**
 - Business name; type (Restaurant, Hotel, Lodge, Cafe, Gym, Salon, Spa, or Other with the type typed in); number of outlets
 - Stage: New → Interested → Quotation sent → Converted (deal closed, setup still to do) → Setup done, or Not interested
+- Quotation amount in rupees, required when a quotation is sent and updatable at Converted if the final price changed. The form reads the number back ("₹4,50,000: 4.5 lakh") so an extra zero is easy to catch. Every change of price is kept in the history.
+- A reason when a lead says no: Price too high, Using another provider, Happy with manual / register, Too small, Not needed now, Owner not interested, or typed in. Reviving the lead clears it.
 - Place: city, main area (Powai, Thane, Mulund…), sub-area or road, shop number or landmark, and an optional GPS pin
 - Owner, manager and staff: name and mobile for each, plus a business number (shop or office phone) for when nobody gives a personal number. At least one number is required.
 - Full history: every visit and call with date, who you met, what they said, and the next follow-up
@@ -21,8 +23,8 @@ Works in any phone browser and can be added to the home screen like an app. One 
 
 **Follow-ups**
 - Each visit or call sets the next follow-up: later today at a time, tomorrow, in 3 days, in a week, any date, or no follow-up; visit or call; and what to do next (Send quotation, Give demo, Meet the owner, Closing, Setup, Collect payment, or typed)
-- Home screen: overdue, today (sorted by time), tomorrow, a count for the rest of the week, and the pipeline with a count per stage
-- Leads screen: filter by stage, area and follow-up; sort by most outlets to see the biggest businesses first
+- Home screen: overdue, today (sorted by time), tomorrow, a count for the rest of the week, the pipeline with a count and rupee value per stage, and "Why they said no" with a count per reason
+- Leads screen: filter by stage, area and follow-up; sort by most outlets or highest quotation
 - Plan screen: a 14-day strip with a count per day; tap a day to see that day's list
 - Change the date without logging a visit ("shop was closed"); the change is kept in history
 
@@ -88,7 +90,7 @@ Everything is in one file (`rite-crm.db`). From **Team → My account**, the adm
 npm test
 ```
 
-The tests cover login, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin
@@ -102,6 +104,4 @@ Code layout:
 - **Push reminders when the app is closed.** The reminder today is the home screen and the red badge when you open it. "Later today at 7 pm" shows on the home screen but does not ring. A 9 am WhatsApp or SMS summary per salesperson is the most reliable next step; it needs a paid messaging provider.
 - **Calling from a company number with call recording.** Calls go out from the salesperson's own phone. Company-number calling needs a cloud telephony provider and is billed per minute.
 - **Offline entry.** Saving needs signal. Unsaved text is kept on the phone, but nothing is queued for later.
-- Quotation amount (₹) per lead, so the pipeline shows value and not just counts.
-- A reason when a lead is marked Not interested (price, already has software, too small…).
 - Photos (shop front, visiting card), Excel import of an existing list, map view, and monthly targets per salesperson.

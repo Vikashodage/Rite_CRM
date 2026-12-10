@@ -36,16 +36,16 @@ async function main() {
   const t = U.today();
   const insLead = db.prepare(`INSERT INTO leads (owner_id, business_name, business_type, outlets, status, city, area, sub_area,
     address, owner_name, owner_mobile, manager_name, manager_mobile, staff_name, staff_mobile, business_mobile,
-    next_followup_date, next_followup_time, next_followup_type, next_followup_note, last_contact_date,
+    quote_amount, lost_reason, next_followup_date, next_followup_time, next_followup_type, next_followup_note, last_contact_date,
     created_by, created_date, created_at, updated_at)
     VALUES (@owner_id, @business_name, @business_type, @outlets, @status, @city, @area, @sub_area,
     @address, @owner_name, @owner_mobile, @manager_name, @manager_mobile, @staff_name, @staff_mobile, @business_mobile,
-    @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @last_contact_date,
+    @quote_amount, @lost_reason, @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @last_contact_date,
     @owner_id, @created_date, @now, @now)`);
   const insInt = db.prepare(`INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after,
-    next_followup_date, next_followup_time, next_followup_type, next_followup_note, created_at)
+    next_followup_date, next_followup_time, next_followup_type, next_followup_note, quote_amount, lost_reason, created_at)
     VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after,
-    @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @now)`);
+    @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @quote_amount, @lost_reason, @now)`);
 
   const fu = (v) => ({
     next_followup_date: v.next ? U.addDays(t, v.next.in) : null,
@@ -76,6 +76,8 @@ async function main() {
         staff_name: s.staff ? s.staff[0] : null,
         staff_mobile: s.staff ? s.staff[1] : null,
         business_mobile: s.business || null,
+        quote_amount: s.visits.reduce((a, v) => v.amount || a, null),
+        lost_reason: last.status === 'not_interested' ? last.reason || null : null,
         ...fu(last),
         last_contact_date: U.addDays(t, last.ago),
         created_date: U.addDays(t, first.ago),
@@ -91,6 +93,8 @@ async function main() {
           met_name: s[v.met] ? s[v.met][0] : null,
           comment: v.said,
           status_after: v.status,
+          quote_amount: v.amount || null,
+          lost_reason: v.reason || null,
           ...fu(v),
           now,
         });

@@ -247,15 +247,21 @@ test("dashboard shows today's and tomorrow's follow-ups", async () => {
 
 test('logging a call updates the next follow-up and keeps history', async () => {
   const next = U.addDays(today, 5);
-  const r = await ravi.post(`/leads/${raviLead.id}/interactions`, {
+  const call = {
     kind: 'call',
     comment: 'Asked for price list',
     next_followup_date: next,
     next_followup_type: 'visit',
     next_followup_note: 'Carry price list',
     status: 'quotation_sent',
-  });
+  };
+  const noPrice = await ravi.post(`/leads/${raviLead.id}/interactions`, call);
+  assert.equal(noPrice.status, 400);
+  assert.match(noPrice.data.error, /quotation amount/);
+  const r = await ravi.post(`/leads/${raviLead.id}/interactions`, { ...call, quote_amount: '45,000' });
   assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.lead.quote_amount, 45000);
+  assert.equal(r.data.interactions[0].quote_amount, 45000, 'the price is kept in history');
   assert.equal(r.data.lead.next_followup_date, next);
   assert.equal(r.data.lead.next_followup_type, 'visit');
   assert.equal(r.data.interactions.length, 2);
@@ -297,6 +303,65 @@ test('rescheduling is recorded as a note', async () => {
   assert.equal(d.data.activity.today.calls, 1);
 });
 
+test('quotation amounts add up in the pipeline; a reason is needed for not interested', async () => {
+  const mk = (name, mobile, visit) =>
+    priya.post('/leads', {
+      business_name: name, business_type: 'Cafe', area: 'Baner', sub_area: 'Baner Road', owner_mobile: mobile,
+      visit: { comment: 'Visited', met_with: 'owner', ...visit },
+    });
+  const bad = await mk('Cafe A', '9811100001', { status: 'quotation_sent', next_followup_date: tomorrow });
+  assert.equal(bad.status, 400);
+  assert.equal((await priya.get('/leads?q=Cafe%20A')).data.total, 0, 'nothing saved when refused');
+  const a = await mk('Cafe A', '9811100001', { status: 'quotation_sent', quote_amount: 60000, next_followup_date: tomorrow });
+  assert.equal(a.status, 201, JSON.stringify(a.data));
+  const b = await mk('Cafe B', '9811100002', { status: 'quotation_sent', quote_amount: 140000, next_followup_date: tomorrow });
+  assert.equal(b.status, 201);
+  for (const bad of [0, -5, 1.5, 'abc', 1e12]) {
+    const r = await priya.patch(`/leads/${a.data.lead.id}`, { quote_amount: bad });
+    assert.equal(r.status, 400, `amount ${bad} should be refused`);
+  }
+  const cleared = await priya.patch(`/leads/${a.data.lead.id}`, { quote_amount: null });
+  assert.equal(cleared.status, 400, 'a quoted lead keeps its amount');
+
+  // Not interested needs a reason; the reason is kept and tallied.
+  const noReason = await priya.post(`/leads/${b.data.lead.id}/interactions`, { comment: 'Went with a cheaper vendor', status: 'not_interested' });
+  assert.equal(noReason.status, 400);
+  assert.match(noReason.data.error, /why/);
+  const lost = await priya.post(`/leads/${b.data.lead.id}/interactions`, {
+    comment: 'Went with a cheaper vendor', status: 'not_interested', lost_reason: 'Price too high',
+  });
+  assert.equal(lost.status, 201);
+  assert.equal(lost.data.lead.lost_reason, 'Price too high');
+  assert.equal(lost.data.lead.next_followup_date, null);
+  assert.equal(lost.data.interactions[0].lost_reason, 'Price too high');
+
+  let d = (await priya.get('/dashboard')).data;
+  assert.equal(d.pipeline_value.quotation_sent, 60000);
+  assert.equal(d.pipeline.not_interested, 1);
+  assert.deepEqual(d.lost_reasons, [{ reason: 'Price too high', n: 1 }]);
+  const meta = (await priya.get('/meta')).data;
+  assert.ok(meta.lost_reasons.includes('Price too high'));
+
+  // Converting can update the price to the final deal amount.
+  const won = await priya.post(`/leads/${a.data.lead.id}/interactions`, { comment: 'Signed', status: 'converted', quote_amount: 55000 });
+  assert.equal(won.status, 201);
+  d = (await priya.get('/dashboard')).data;
+  assert.equal(d.pipeline_value.quotation_sent, 0);
+  assert.equal(d.pipeline_value.converted, 55000);
+  const byAmount = (await priya.get('/leads?sort=amount')).data.leads;
+  assert.equal(byAmount[0].id, b.data.lead.id, 'biggest quotation first');
+
+  // Reviving a lost lead clears the old reason.
+  const back = await priya.post(`/leads/${b.data.lead.id}/interactions`, { comment: 'Vendor let them down, wants to talk again', status: 'interested', next_followup_date: tomorrow });
+  assert.equal(back.data.lead.lost_reason, null);
+  assert.equal((await priya.get('/dashboard')).data.lost_reasons.length, 0);
+  // Edit form: marking not interested also needs a reason.
+  const e1 = await priya.patch(`/leads/${b.data.lead.id}`, { status: 'not_interested' });
+  assert.equal(e1.status, 400);
+  const e2 = await priya.patch(`/leads/${b.data.lead.id}`, { status: 'not_interested', lost_reason: 'Too small' });
+  assert.equal(e2.data.lead.lost_reason, 'Too small');
+});
+
 test('requests without the app header are blocked', async () => {
   const r = await ravi.post('/leads', { business_name: 'x', owner_mobile: '9000000000' }, { csrf: false });
   assert.equal(r.status, 403);
@@ -305,7 +370,7 @@ test('requests without the app header are blocked', async () => {
 test('admin can reassign leads; the old owner loses access', async () => {
   const r = await admin.post(`/users/${priyaId}/reassign`, { to_user_id: raviId });
   assert.equal(r.status, 200);
-  assert.equal(r.data.moved, 1);
+  assert.equal(r.data.moved, 3, "Priya's first lead plus the two cafes");
   assert.equal((await priya.get(`/leads/${priyaLead.id}`)).status, 404);
   assert.equal((await ravi.get(`/leads/${priyaLead.id}`)).status, 200);
 });
@@ -328,6 +393,7 @@ test('admin cannot lock themselves out', async () => {
 test('CSV export works for admin and neutralises formulas', async () => {
   await ravi.post('/leads', { business_name: '=HYPERLINK("x")', owner_mobile: '9111111111' });
   assert.match((await admin.get('/export/leads.csv')).data, /Business number/);
+  assert.match((await admin.get('/export/leads.csv')).data, /Quotation amount \(Rs\),Not interested reason/);
   const r = await admin.get('/export/leads.csv');
   assert.equal(r.status, 200);
   assert.match(r.data, /Sharma Electricals/);

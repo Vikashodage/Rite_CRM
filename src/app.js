@@ -24,12 +24,23 @@ const FOLLOWUP_TYPES = ['visit', 'call'];
 const BUSINESS_TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const PHONE_FIELDS = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
+// Quick picks when a lead says no. Anything else is typed in.
+const LOST_REASONS = [
+  'Price too high',
+  'Using another provider',
+  'Happy with manual / register',
+  'Too small',
+  'Not needed now',
+  'Owner not interested',
+];
+const MAX_AMOUNT = 100000000; // ₹10 crore: anything bigger is a typo
 
 const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.outlets, l.status, l.city,
   l.area, l.sub_area, l.address, l.latitude, l.longitude, l.owner_name, l.owner_mobile,
   l.manager_name, l.manager_mobile, l.staff_name, l.staff_mobile, l.business_mobile,
   l.next_followup_date, l.next_followup_time, l.next_followup_type, l.next_followup_note,
-  l.last_contact_date, l.created_date, l.created_at, l.updated_at, u.name AS salesperson`;
+  l.quote_amount, l.lost_reason, l.last_contact_date, l.created_date, l.created_at, l.updated_at,
+  u.name AS salesperson`;
 
 const FOLLOWUP_ORDER = `l.next_followup_date, l.next_followup_time IS NULL, l.next_followup_time,
   l.next_followup_type DESC, l.business_name COLLATE NOCASE`;
@@ -97,11 +108,11 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       WHERE i.lead_id = ? ORDER BY i.date DESC, i.id DESC`),
     insertInteraction: db.prepare(`
       INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after,
-        next_followup_date, next_followup_time, next_followup_type, next_followup_note, latitude,
-        longitude, created_at)
+        next_followup_date, next_followup_time, next_followup_type, next_followup_note, quote_amount,
+        lost_reason, latitude, longitude, created_at)
       VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after,
-        @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @latitude,
-        @longitude, @created_at)`),
+        @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @quote_amount,
+        @lost_reason, @latitude, @longitude, @created_at)`),
   };
 
   // ---------- access scope ----------
@@ -205,10 +216,32 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     set('staff_name', (v) => str(v, 100));
     set('staff_mobile', (v) => phone(v, 'Staff mobile'));
     set('business_mobile', (v) => phone(v, 'Business number'));
+    set('quote_amount', amount);
+    set('lost_reason', (v) => clean(str(v, 200)));
     if (!partial || has('business_name')) {
       if (!out.business_name) throw new HttpError(400, 'Business name is required.');
     }
     return out;
+  }
+
+  function amount(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(String(v).replace(/[₹,\s]/g, ''));
+    if (!Number.isInteger(n) || n < 1 || n > MAX_AMOUNT) {
+      throw new HttpError(400, 'Quotation amount must be whole rupees, like 45000.');
+    }
+    return n;
+  }
+
+  // Each stage needs its own detail: a price once a quotation is out, a reason when they say no.
+  // `lead` holds what is already saved, so an amount entered earlier still counts.
+  function checkStage(status, fields, lead = {}) {
+    if (status === 'quotation_sent' && !(fields.quote_amount || lead.quote_amount)) {
+      throw new HttpError(400, 'Enter the quotation amount.');
+    }
+    if (status === 'not_interested' && !(fields.lost_reason || lead.lost_reason)) {
+      throw new HttpError(400, 'Choose why they are not interested.');
+    }
   }
 
   function parseFollowup(body, today) {
@@ -246,6 +279,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       status_after = body.status;
     }
     const fu = parseFollowup(body, today);
+    const lost_reason = status_after === 'not_interested' ? clean(str(body.lost_reason, 200)) : null;
     return {
       kind,
       date,
@@ -253,6 +287,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       met_name: str(body.met_name, 100),
       comment,
       status_after,
+      quote_amount: amount(body.quote_amount),
+      lost_reason,
       ...fu,
       latitude: num(body.latitude, -90, 90),
       longitude: num(body.longitude, -180, 180),
@@ -260,14 +296,25 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
   }
 
   function recordInteraction(lead, userId, it) {
-    q.insertInteraction.run({ lead_id: lead.id, user_id: userId, created_at: U.nowIso(), ...it });
+    q.insertInteraction.run({
+      quote_amount: null,
+      lost_reason: null,
+      lead_id: lead.id,
+      user_id: userId,
+      created_at: U.nowIso(),
+      ...it,
+    });
     const lastContact =
       it.kind === 'note' || (lead.last_contact_date && lead.last_contact_date > it.date)
         ? lead.last_contact_date
         : it.date;
+    // The reason only describes a lead that is currently "not interested"; reviving it clears it.
+    const lostReason =
+      it.status_after === 'not_interested' ? it.lost_reason || lead.lost_reason : it.status_after ? null : lead.lost_reason;
     db.prepare(
       `UPDATE leads SET next_followup_date = ?, next_followup_time = ?, next_followup_type = ?,
-        next_followup_note = ?, last_contact_date = ?, status = COALESCE(?, status), updated_at = ?
+        next_followup_note = ?, last_contact_date = ?, status = COALESCE(?, status),
+        quote_amount = COALESCE(?, quote_amount), lost_reason = ?, updated_at = ?
        WHERE id = ?`
     ).run(
       it.next_followup_date,
@@ -276,6 +323,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       it.next_followup_note,
       lastContact,
       it.status_after,
+      it.quote_amount ?? null,
+      lostReason ?? null,
       U.nowIso(),
       lead.id
     );
@@ -390,6 +439,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       statuses: STATUSES,
       business_types: BUSINESS_TYPES,
       other_types: customTypes,
+      lost_reasons: LOST_REASONS,
       cities,
       areas,
       sub_areas: subAreas,
@@ -467,6 +517,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       recent: 'l.updated_at DESC',
       followup: `l.next_followup_date IS NULL, ${FOLLOWUP_ORDER}`,
       outlets: 'l.outlets IS NULL, l.outlets DESC, l.business_name COLLATE NOCASE',
+      amount: 'l.quote_amount IS NULL, l.quote_amount DESC, l.business_name COLLATE NOCASE',
       name: 'l.business_name COLLATE NOCASE ASC',
       created: 'l.created_at DESC',
     };
@@ -519,6 +570,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     lead.city = cityFor(req, ownerId, lead.city);
     snapPlace(lead);
     const visit = body.visit ? parseInteraction(body.visit, today) : null;
+    if (visit) {
+      checkStage(visit.status_after, visit, lead);
+    } else {
+      checkStage(lead.status, lead);
+    }
+    if (lead.status !== 'not_interested') lead.lost_reason = null;
 
     const id = db.transaction(() => {
       const now = U.nowIso();
@@ -526,12 +583,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
         .prepare(
           `INSERT INTO leads (owner_id, business_name, business_type, outlets, status, city, area,
             sub_area, address, latitude, longitude, owner_name, owner_mobile, manager_name,
-            manager_mobile, staff_name, staff_mobile, business_mobile, created_by, created_date,
-            created_at, updated_at)
+            manager_mobile, staff_name, staff_mobile, business_mobile, quote_amount, lost_reason,
+            created_by, created_date, created_at, updated_at)
            VALUES (@owner_id, @business_name, @business_type, @outlets, @status, @city, @area,
             @sub_area, @address, @latitude, @longitude, @owner_name, @owner_mobile, @manager_name,
-            @manager_mobile, @staff_name, @staff_mobile, @business_mobile, @created_by, @created_date,
-            @now, @now)`
+            @manager_mobile, @staff_name, @staff_mobile, @business_mobile, @quote_amount, @lost_reason,
+            @created_by, @created_date, @now, @now)`
         )
         .run({ ...lead, owner_id: ownerId, created_by: req.user.id, created_date: today, now });
       const newLead = q.leadById.get(info.lastInsertRowid);
@@ -558,6 +615,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     if (changes.area && changes.city === undefined) changes.city = lead.city;
     snapPlace(changes);
     if (changes.city === lead.city && body.city === undefined) delete changes.city;
+    const status = changes.status || lead.status;
+    checkStage(status, { ...lead, ...changes });
+    if (status !== 'not_interested' && (lead.lost_reason || changes.lost_reason)) changes.lost_reason = null;
     requireOnePhone({ ...lead, ...changes });
     const keys = Object.keys(changes);
     if (keys.length) {
@@ -578,6 +638,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     const today = U.today();
     const lead = getLeadOr404(req, req.params.id);
     const it = parseInteraction(req.body || {}, today);
+    checkStage(it.status_after, it, lead);
     db.transaction(() => recordInteraction(lead, req.user.id, it))();
     res.status(201).json({ lead: q.leadById.get(lead.id), interactions: q.interactions.all(lead.id) });
   });
@@ -672,16 +733,30 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       .get(...scope.params);
 
     const pipeline = Object.fromEntries(STATUSES.map((st) => [st, 0]));
+    const pipelineValue = Object.fromEntries(STATUSES.map((st) => [st, 0]));
     for (const r of db
-      .prepare(`SELECT l.status, COUNT(*) AS n FROM leads l WHERE ${scope.sql} GROUP BY l.status`)
+      .prepare(
+        `SELECT l.status, COUNT(*) AS n, COALESCE(SUM(l.quote_amount), 0) AS value
+         FROM leads l WHERE ${scope.sql} GROUP BY l.status`
+      )
       .all(...scope.params)) {
       pipeline[r.status] = r.n;
+      pipelineValue[r.status] = r.value;
     }
+    const lostReasons = db
+      .prepare(
+        `SELECT COALESCE(l.lost_reason, 'No reason given') AS reason, COUNT(*) AS n FROM leads l
+         WHERE ${scope.sql} AND l.status = 'not_interested'
+         GROUP BY COALESCE(l.lost_reason, 'No reason given') COLLATE NOCASE ORDER BY n DESC, reason`
+      )
+      .all(...scope.params);
 
     const out = {
       today,
       tomorrow,
       pipeline,
+      pipeline_value: pipelineValue,
+      lost_reasons: lostReasons,
       overdue,
       due_today: dueToday,
       due_tomorrow: dueTomorrow,
@@ -833,6 +908,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       ['business_type', 'Type'],
       ['outlets', 'Outlets'],
       ['status', 'Status'],
+      ['quote_amount', 'Quotation amount (Rs)'],
+      ['lost_reason', 'Not interested reason'],
       ['city', 'City'],
       ['area', 'Area'],
       ['sub_area', 'Sub-area / road'],
