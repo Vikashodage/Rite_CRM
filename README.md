@@ -69,6 +69,10 @@ All settings are in [`.env.example`](.env.example).
 
 Everything is in one file (`rite-crm.db`). From **Team → My account**, the admin can download a full backup. Do this weekly and keep it off the server (Google Drive, email to yourself). To restore, stop the app and replace the database file with the backup.
 
+## Preview page (no server)
+
+`node scripts/build-demo.js` writes `demo/rite-crm-preview.html`: the same app running on sample data inside the browser, for showing people before it's hosted. Nothing in it is saved. It is not for real use.
+
 ## Development
 
 ```bash

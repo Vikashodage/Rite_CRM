@@ -648,7 +648,7 @@
     // Filters update the address (so Back keeps them) without re-drawing the page.
     const apply = () => {
       const p = new URLSearchParams(Object.entries(f).filter(([, v]) => v));
-      history.replaceState(null, '', '#/leads' + (p.toString() ? '?' + p : ''));
+      try { history.replaceState(null, '', '#/leads' + (p.toString() ? '?' + p : '')); } catch { /* some embedded frames block this; filters still apply */ }
       refresh().catch((err) => toast(err.message));
     };
     const form = qs('#filters');
@@ -1248,6 +1248,8 @@
       state.user = null;
       // Don't leave this person's half-typed entries on a shared phone.
       Object.keys(localStorage).filter((k) => k.startsWith('rite.')).forEach((k) => localStorage.removeItem(k));
+      // The next person to log in starts on Home, not on this account page.
+      try { history.replaceState(null, '', '#/'); } catch { /* ignore */ }
       renderLogin();
     });
   }
