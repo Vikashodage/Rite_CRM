@@ -21,6 +21,7 @@ async function main() {
   }
 
   const app = createApp({ db });
+  app.locals.backups.start();
   const port = Number(process.env.PORT || 3000);
   const server = app.listen(port, () => {
     console.log(`Rite CRM running on http://localhost:${port} (database: ${dbFile}, time zone: ${TZ})`);

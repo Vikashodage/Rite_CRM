@@ -710,6 +710,7 @@
       totals: { leads: leads.length, converted: leads.filter(won).length, interested: leads.filter((l) => l.status === 'interested').length },
     };
     if (u.role === 'admin') {
+      o.backup_warning = backupStatus().warning;
       const wk = weekStart(t);
       o.team = db.users
         .filter((x) => x.active)
@@ -829,6 +830,23 @@
     for (const l of db.leads) if (l.owner_id === from.id) { l.owner_id = to.id; l.updated_at = nowIso(); moved++; }
     if (moved) log(me().id, 'lead.reassign_all', `Moved ${moved} lead${moved === 1 ? '' : 's'} from ${from.name} to ${to.name}`, { subject: from.id });
     return { moved };
+  });
+
+  // ---------- backups (the preview shows what a server without off-site backup looks like) ----------
+  const backupState = { kept: [1, 2, 3].map((n) => ({ date: addDays(today(), -n) })), last_at: new Date(Date.now() - 22 * 36e5).toISOString() };
+  const backupStatus = () => ({
+    time: '02:00', last_at: backupState.last_at, last_size: 48213, targets: [], offsite_last_ok: null, offsite_last_try: null,
+    offsite_last_error: null, warning: 'Backups are not sent off the server. If its disk fails, every lead is lost.',
+    kept: backupState.kept.map((k) => ({ name: `rite-crm-${k.date}.db.gz`, date: k.date, size: 48213 })),
+    keep_rule: 'the last 7 days, plus one a week for 8 weeks before that',
+  });
+  route('GET', /^\/backups$/, () => { admin(); return backupStatus(); });
+  route('POST', /^\/backups\/run$/, () => {
+    admin();
+    if (!backupState.kept.some((k) => k.date === today())) backupState.kept.unshift({ date: today() });
+    backupState.last_at = nowIso();
+    log(me().id, 'backup.run', 'Made a backup');
+    return backupStatus();
   });
 
   // ---------- activity log and deleted leads ----------

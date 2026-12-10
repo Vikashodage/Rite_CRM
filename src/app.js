@@ -23,6 +23,7 @@ const {
 } = require('./auth');
 const compression = require('compression');
 const { createAudit, registerHistory, NEXT_LEAD_ID } = require('./history');
+const { createBackups } = require('./backup');
 const U = require('./util');
 const { HttpError, str } = U;
 
@@ -72,7 +73,7 @@ const LAST_COMMENT = `(SELECT i.comment FROM interactions i
   WHERE i.lead_id = l.id AND i.comment IS NOT NULL AND i.kind != 'note'
   ORDER BY i.date DESC, i.id DESC LIMIT 1) AS last_comment`;
 
-function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKey }) {
+function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKey, env = process.env, backupDir }) {
   const app = express();
   const auth = createAuth(db);
   const limiter = createLoginLimiter();
@@ -163,6 +164,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
 
   const audit = createAudit(db);
   const history = registerHistory(api, { db, q, audit });
+  const backups = createBackups({ db, dbFile: db.name, audit, env, dir: backupDir });
+  app.locals.backups = backups;
 
   // ---------- access scope ----------
   // Salespeople only ever see their own leads. The admin sees everyone's,
@@ -1050,6 +1053,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     };
 
     if (req.user.role === 'admin') {
+      out.backup_warning = backups.status().warning;
       const week = U.weekStart(today);
       out.team = db
         .prepare(
@@ -1298,6 +1302,17 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="rite-crm-leads-${U.today()}.csv"`);
     res.send('﻿' + lines.join('\r\n'));
+  });
+
+  api.get('/backups', requireAdmin, (req, res) => res.json(backups.status()));
+
+  api.post('/backups/run', requireAdmin, async (req, res) => res.json(await backups.run('manual', req.user.id)));
+
+  api.get('/backups/file/:name', requireAdmin, (req, res) => {
+    const file = backups.fileFor(req.params.name);
+    if (!file) throw new HttpError(404, 'That backup is not kept any more.');
+    audit(req.user.id, 'backup.download', `Downloaded the backup of ${req.params.name.slice(9, 19)}`);
+    res.download(file, req.params.name);
   });
 
   api.get('/backup', requireAdmin, async (req, res) => {

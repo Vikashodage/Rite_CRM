@@ -100,7 +100,12 @@ All settings are in [`.env.example`](.env.example).
 
 ## Backups
 
-Everything is in one file (`rite-crm.db`). From **Team → My account**, the admin can download a full backup. Do this weekly and keep it off the server (Google Drive, email to yourself). To restore, stop the app and replace the database file with the backup.
+Everything is in one file (`rite-crm.db`).
+
+- **Every night** (02:00, set with `BACKUP_TIME`) the app saves a gzipped copy in a `backups` folder next to the database. It keeps the last 7 days plus one a week for 8 weeks. These undo mistakes; they don't survive the server's disk failing.
+- **Off the server:** set `RESEND_API_KEY` and `BACKUP_EMAIL_TO` to have each night's copy emailed to you (free Resend account; it uses HTTPS, so hosts that block email ports don't matter), and/or `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to get it in a Telegram chat. **Team → Backups** has step-by-step setup, a "Back up now" button, the last result, and downloads of the copies kept on the server.
+- Until one of those is set, the admin's home page says so. It also warns if sending fails or no backup has gone out in two days.
+- **Restore:** unzip the `.gz` (7-Zip on Windows), stop the app, put the file in place of `rite-crm.db`, start the app.
 
 **PIN key.** Next to the database the app keeps `pin-key.secret`. PINs are stored mixed with this key, so a leaked backup can't be used to work out anyone's PIN; the downloaded backup doesn't include it. If you move to a new server without this file, everything keeps working except salespeople's PINs: reset each one from **Team**. To avoid that, copy `pin-key.secret` once and keep it somewhere other than your backups (a password manager).
 

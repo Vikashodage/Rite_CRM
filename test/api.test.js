@@ -822,3 +822,113 @@ test('a badly encoded cookie is ignored, HSTS on HTTPS, gzip for app code', asyn
     f.close();
   }
 });
+
+test('backups: which copies are kept, and when the nightly one is due', () => {
+  const { filesToDelete, isDue } = require('../src/backup');
+  const names = Array.from({ length: 120 }, (_, i) => `rite-crm-${U.addDays('2026-12-10', -i)}.db.gz`);
+  const gone = new Set(filesToDelete([...names, 'notes.txt']));
+  const kept = names.filter((n) => !gone.has(n));
+  assert.equal(kept.length, 15, 'seven days plus eight weeks');
+  assert.deepEqual(kept.slice(0, 7), names.slice(0, 7));
+  assert.ok(!gone.has('notes.txt'), 'other files are left alone');
+  // 02:00 India time = 20:30 UTC the day before.
+  assert.equal(isDue(null), true);
+  assert.equal(isDue('2026-12-10', new Date('2026-12-10T20:00:00Z'), '02:00'), false, '01:30 on the 11th: not yet');
+  assert.equal(isDue('2026-12-10', new Date('2026-12-10T20:31:00Z'), '02:00'), true);
+  assert.equal(isDue('2026-12-11', new Date('2026-12-10T22:00:00Z'), '02:00'), false, 'already done today');
+});
+
+test('backups: kept on the server, emailed and sent to Telegram; failures are reported', async () => {
+  const http = require('http');
+  const zlib = require('zlib');
+  const os = require('os');
+  const path = require('path');
+  const fs = require('fs');
+  const got = [];
+  let emailStatus = 200;
+  const mock = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      got.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks) });
+      const isEmail = req.url === '/emails';
+      res.writeHead(isEmail ? emailStatus : 200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(isEmail && emailStatus !== 200 ? { message: 'API key is invalid' } : { ok: true }));
+    });
+  });
+  await new Promise((r) => mock.listen(0, r));
+  const m = `http://127.0.0.1:${mock.address().port}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rite-bk-'));
+  const f = await freshServer({
+    backupDir: dir,
+    env: {
+      RESEND_API_KEY: 're_test_key',
+      BACKUP_EMAIL_TO: 'owner@example.com',
+      RESEND_API_URL: `${m}/emails`,
+      TELEGRAM_BOT_TOKEN: '123:secret-token',
+      TELEGRAM_CHAT_ID: '4242',
+      TELEGRAM_API_URL: m,
+    },
+  });
+  try {
+    await f.boss.post('/leads', { business_name: 'Backup Bakery', business_mobile: '9822012345' });
+    const before = (await f.boss.get('/backups')).data;
+    assert.equal(before.targets.length, 2);
+    const r = await f.boss.post('/backups/run');
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.kept.length, 1);
+    assert.equal(r.data.warning, null);
+    assert.ok(r.data.offsite_last_ok);
+    // The email carries the gzipped database.
+    const email = got.find((g) => g.url === '/emails');
+    assert.equal(email.headers.authorization, 'Bearer re_test_key');
+    const body = JSON.parse(email.body);
+    assert.deepEqual(body.to, ['owner@example.com']);
+    assert.match(body.subject, /^Rite CRM backup \d{4}-\d{2}-\d{2}$/);
+    const dbBytes = zlib.gunzipSync(Buffer.from(body.attachments[0].content, 'base64'));
+    assert.equal(dbBytes.subarray(0, 15).toString(), 'SQLite format 3');
+    const restoredFile = path.join(dir, 'check.db');
+    fs.writeFileSync(restoredFile, dbBytes);
+    const copy = openDb(restoredFile);
+    assert.equal(copy.prepare("SELECT COUNT(*) AS n FROM leads WHERE business_name = 'Backup Bakery'").get().n, 1);
+    copy.close();
+    fs.rmSync(restoredFile);
+    // And Telegram gets the file.
+    const tg = got.find((g) => g.url === '/bot123:secret-token/sendDocument');
+    assert.ok(tg, got.map((g) => g.url).join(','));
+    assert.match(tg.body.toString('latin1'), /name="chat_id"\r\n\r\n4242/);
+    assert.match(tg.body.toString('latin1'), /filename="rite-crm-\d{4}-\d{2}-\d{2}\.db\.gz"/);
+    // Downloading a kept copy: admin only, and only names the app made.
+    const name = r.data.kept[0].name;
+    const dl = await fetch(`${f.at}/api/backups/file/${name}`, { headers: { Cookie: '' } });
+    assert.equal(dl.status, 401);
+    const ok = await f.boss.get(`/backups/file/${name}`);
+    assert.equal(ok.status, 200);
+    assert.equal((await f.boss.get('/backups/file/..%2F..%2Fetc%2Fpasswd')).status, 404);
+    assert.equal((await f.boss.get('/backups/file/rite-crm-2020-01-01.db.gz')).status, 404);
+    // A failed send is reported, and the copy on the server is still made.
+    emailStatus = 401;
+    const bad = (await f.boss.post('/backups/run')).data;
+    assert.match(bad.offsite_last_error, /email: Email service answered 401: API key is invalid\./);
+    assert.ok(!bad.offsite_last_error.includes('secret-token'));
+    assert.match(bad.warning, /couldn't be sent off the server/);
+    assert.match((await f.boss.get('/dashboard')).data.backup_warning, /couldn't be sent/);
+    emailStatus = 200;
+    assert.equal((await f.boss.post('/backups/run')).data.warning, null, 'clears once it works again');
+    assert.ok((await f.boss.get('/audit?kind=downloads')).data.entries.some((e) => e.action === 'backup.run'));
+  } finally {
+    f.close();
+    mock.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('backups: the admin is warned when nothing is sent off the server', async () => {
+  const s = (await admin.get('/backups')).data;
+  assert.deepEqual(s.targets, []);
+  assert.match(s.warning, /not sent off the server/);
+  assert.match((await admin.get('/dashboard')).data.backup_warning, /not sent off the server/);
+  assert.equal((await ravi.get('/dashboard')).data.backup_warning, undefined);
+  assert.equal((await ravi.get('/backups')).status, 403);
+  assert.equal((await ravi.post('/backups/run')).status, 403);
+});

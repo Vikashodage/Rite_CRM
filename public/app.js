@@ -738,6 +738,7 @@
       title: 'Home',
       tab: 'home',
       body: html`
+        ${d.backup_warning ? html`<a class="warn-bar" href="#/backups">${d.backup_warning} <span class="go">Fix this</span></a>` : ''}
         ${ownerPicker()}
         <p class="lede"><span class="date">${fmtLong(d.today)}</span>${summary}</p>
         <p class="pad small muted">${did} This week: ${plural(w.visits, 'visit')}, ${plural(w.calls, 'call')}, ${plural(w.new_leads, 'new shop')}.</p>
@@ -1469,6 +1470,7 @@
         <nav class="hub" aria-label="Admin tools">
           <a href="#/activity">Activity log</a>
           <a href="#/deleted">Deleted leads</a>
+          <a href="#/backups">Backups</a>
         </nav>
         <details class="panel" ${new Raw(users.length <= 1 ? 'open' : '')}><summary>Add a salesperson</summary><div class="inner">
           <form id="add-user" novalidate>
@@ -1663,9 +1665,8 @@
         ${isAdmin() ? html`<h2 class="section-head"><span>Data</span></h2>
           <div class="detail-actions">
             <a class="btn secondary" href="/api/export/leads.csv${ownerFilter() ? `?owner=${ownerFilter()}` : ''}" download>Download leads (Excel CSV)</a>
-            <a class="btn secondary" href="/api/backup" download>Download full backup</a>
-          </div>
-          <p class="pad small muted">Download a backup every week and keep it somewhere safe, like Google Drive.</p>` : ''}
+            <a class="btn secondary" href="#/backups">Backups</a>
+          </div>` : ''}
         ${u.role === 'admin' ? html`<details class="panel"><summary>Change password</summary><div class="inner">
           <form id="pw" novalidate>
             ${field('Current password', html`<input class="input" type="password" name="current" autocomplete="current-password" required>`)}
@@ -1845,6 +1846,68 @@
     });
   }
 
+  async function viewBackups() {
+    if (!isAdmin()) return go('/', { replace: true });
+    const token = state.navToken;
+    loading('Backups', 'team');
+    const b = await api('GET', '/backups');
+    if (token !== state.navToken) return;
+    const when = (iso) => (iso ? `${dayLabel(new Date(iso).toLocaleDateString('en-CA', { timeZone: state.config.timezone }))}, ${fmtClock(iso)}` : 'never');
+    const size = (n) => (n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
+    const [hh, mm] = b.time.split(':');
+    const target = (t) => (t.kind === 'email' ? `Email to ${t.to}` : `Telegram, ${t.to}`);
+    shell({
+      title: 'Backups',
+      tab: 'team',
+      back: '/team',
+      body: html`
+        ${b.warning ? html`<div class="error-box">${b.warning}</div>` : ''}
+        <p class="pad">Every night at ${fmtTime(`${hh}:${mm}`)} the app makes a backup of every lead and visit.
+          Last backup: <strong>${when(b.last_at)}</strong>${b.last_size ? ` (${size(b.last_size)})` : ''}.</p>
+        <h2 class="section-head"><span>Sent off the server</span></h2>
+        ${b.targets.length
+          ? html`<ul class="trash">${b.targets.map((t) => html`<li><div class="c-head">${target(t)}</div></li>`)}</ul>
+            <p class="pad small muted">Last sent: ${when(b.offsite_last_ok)}.${b.offsite_last_error ? ` Last problem: ${b.offsite_last_error}` : ''}</p>`
+          : html`<div class="pad setup-steps">
+              <p>Not set up. The copies below sit on the same disk as the app, so if that disk fails they go with it. Pick one of these. Both are free.</p>
+              <details class="panel"><summary>Email them to me (Resend)</summary><div class="inner"><ol>
+                <li>Sign up at resend.com with the email address that should get the backups.</li>
+                <li>Open API Keys and create a key. Copy it.</li>
+                <li>In your hosting settings (on Railway: the service's Variables), add <code>RESEND_API_KEY</code> with that key and <code>BACKUP_EMAIL_TO</code> with your email address. Redeploy.</li>
+                <li>Come back here and tap "Back up now" to check it arrives.</li>
+              </ol><p class="small muted">Without a domain of your own added in Resend, it can only send to the address you signed up with. That is all a backup needs.</p></div></details>
+              <details class="panel"><summary>Send them to a Telegram chat</summary><div class="inner"><ol>
+                <li>In Telegram, open @BotFather, send /newbot and follow the steps. Copy the token it gives you.</li>
+                <li>Send any message to your new bot. Then open api.telegram.org/bot&lt;your token&gt;/getUpdates in a browser and copy the number after "chat":{"id":</li>
+                <li>Add <code>TELEGRAM_BOT_TOKEN</code> and <code>TELEGRAM_CHAT_ID</code> in your hosting settings. Redeploy.</li>
+                <li>Come back here and tap "Back up now".</li>
+              </ol></div></details>
+            </div>`}
+        <div class="pad"><button class="btn" type="button" id="run-backup">Back up now${b.targets.length ? ' and send' : ''}</button></div>
+        <h2 class="section-head"><span>Copies on the server</span><span class="count">${b.kept.length}</span></h2>
+        <p class="pad small muted">Kept: ${b.keep_rule}. Use these to undo a mistake, such as a lot of leads changed by accident.</p>
+        ${b.kept.length
+          ? html`<ul class="trash">${b.kept.map((k) => html`<li class="kept"><span>${dayLabel(k.date)} <span class="muted small">${size(k.size)}</span></span>
+              <a class="btn small secondary" href="/api/backups/file/${k.name}" download>Download</a></li>`)}</ul>`
+          : html`<p class="empty">None yet. The first one is made tonight, or tap "Back up now".</p>`}
+        <details class="panel"><summary>How to restore a backup</summary><div class="inner"><ol>
+          <li>Unzip the .gz file (on Windows, 7-Zip opens it). You get one file: the database.</li>
+          <li>Stop the app. Rename that file to <code>rite-crm.db</code> and put it in place of the database file (on Railway: in the volume at /data).</li>
+          <li>Start the app. Keep the <code>pin-key.secret</code> file that is already there, or salespeople will need new PINs.</li>
+        </ol></div></details>`,
+    });
+    on('#run-backup', 'click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Backing up…';
+      try {
+        const r = await api('POST', '/backups/run');
+        toast(r.offsite_last_error ? 'Backup saved here, but sending it failed' : r.targets.length ? 'Backup made and sent' : 'Backup made');
+        viewBackups();
+      } catch (err) { toast(err.message); btn.disabled = false; }
+    });
+  }
+
   // ------------------------------------------------------------------
   // Router
   // ------------------------------------------------------------------
@@ -1860,6 +1923,7 @@
     [/^\/me$/, viewMe, 'My account', 'me'],
     [/^\/activity$/, viewActivity, 'Activity log', 'team'],
     [/^\/deleted$/, viewDeleted, 'Deleted leads', 'team'],
+    [/^\/backups$/, viewBackups, 'Backups', 'team'],
   ];
 
   async function route() {

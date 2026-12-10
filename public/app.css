@@ -1097,7 +1097,7 @@ details.panel > .inner { padding: 0 16px 16px; }
 .hub a {
   display: inline-flex; align-items: center; min-height: 40px; padding: 6px 14px;
   border: 1px solid var(--rule); border-radius: 999px; background: var(--paper);
-  color: var(--ink); text-decoration: none; font-weight: 500;
+  color: var(--ink-deep); text-decoration: none; font-weight: 500;
 }
 .hub a:hover { background: var(--pick); border-color: transparent; }
 .filters { display: grid; gap: 10px; }
@@ -1115,3 +1115,17 @@ details.panel > .inner { padding: 0 16px 16px; }
 .c-diff s { color: var(--muted); }
 .trash .btn-row { margin-top: 8px; }
 .trash .btn-row > .btn { flex: 0 1 auto; }
+
+/* ---------- Backups ---------- */
+.warn-bar {
+  display: block; margin: 12px 16px 0; padding: 12px 14px;
+  border-left: 4px solid var(--due-bar); border-radius: 8px;
+  background: var(--due-wash); color: var(--text); text-decoration: none; line-height: 1.4;
+}
+.warn-bar .go { color: var(--ink); font-weight: 600; white-space: nowrap; }
+.setup-steps > p { margin-top: 0; }
+.setup-steps .panel { margin: 10px 0 0; }
+.setup-steps ol, .panel ol { margin: 0; padding-left: 20px; }
+.setup-steps li, .panel ol li { padding: 3px 0; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: var(--desk); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+.trash .kept { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
