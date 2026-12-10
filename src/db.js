@@ -222,6 +222,11 @@ const MIGRATIONS = [
   ALTER TABLE users ADD COLUMN pin_fails INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE users ADD COLUMN pin_locked_until TEXT;
   `,
+
+  // v6: each lock in a row lasts twice as long, so slow guessing gets nowhere.
+  `
+  ALTER TABLE users ADD COLUMN pin_locks INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 function openDb(file) {

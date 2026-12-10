@@ -14,8 +14,14 @@ const {
   createLoginLimiter,
   PIN_TRIES,
   PIN_LOCK_MINUTES,
+  pinLockMinutes,
+  loadPinKey,
+  hashPin,
+  verifyPin,
+  isPepperedPin,
   checkPin,
 } = require('./auth');
+const compression = require('compression');
 const U = require('./util');
 const { HttpError, str } = U;
 
@@ -65,10 +71,28 @@ const LAST_COMMENT = `(SELECT i.comment FROM interactions i
   WHERE i.lead_id = l.id AND i.comment IS NOT NULL AND i.kind != 'note'
   ORDER BY i.date DESC, i.id DESC LIMIT 1) AS last_comment`;
 
-function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
+function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKey }) {
   const app = express();
   const auth = createAuth(db);
   const limiter = createLoginLimiter();
+  // Wrong PINs on numbers that aren't salespeople lock the same way, so a lock doesn't reveal who works here.
+  const ghostPins = createLoginLimiter({
+    perPair: Infinity,
+    perIp: Infinity,
+    perAccount: PIN_TRIES,
+    accountWindowMs: PIN_LOCK_MINUTES * 60000,
+  });
+
+  if (!pinKey) {
+    const loaded = loadPinKey(db.name);
+    pinKey = loaded.key;
+    if (loaded.created && loaded.file && db.prepare("SELECT 1 FROM users WHERE pin_hash LIKE 'pscrypt$%' LIMIT 1").get()) {
+      console.warn(
+        `The PIN key file ${loaded.file} was missing, so a new one was made. ` +
+          "PINs set before this no longer work: reset each salesperson's PIN from Team."
+      );
+    }
+  }
 
   if (process.env.NODE_ENV === 'production' || process.env.TRUST_PROXY) app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -84,8 +108,13 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=()');
+    // Once a phone has used HTTPS, it never falls back to plain HTTP for this site.
+    if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     next();
   });
+
+  // Gzip: app code is a quarter of the size on a weak mobile connection.
+  app.use(compression());
 
   app.use(
     express.static(publicDir, {
@@ -413,43 +442,63 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
 
   const lockedError = (until) => {
     const min = Math.max(1, Math.ceil((new Date(until) - Date.now()) / 60000));
-    return new HttpError(
-      429,
-      `Too many wrong PINs. Try again in ${min} minute${min === 1 ? '' : 's'}, or ask your admin to reset your PIN.`
-    );
+    const wait = min < 90 ? `${min} minute${min === 1 ? '' : 's'}` : `${Math.ceil(min / 60)} hours`;
+    return new HttpError(429, `Too many wrong PINs. Try again in ${wait}, or ask your admin to reset your PIN.`);
   };
-  let dummyHash = null; // so a wrong number takes as long to check as a wrong PIN
+  // So a wrong username or number takes as long to check as a wrong password or PIN.
+  let dummyHash = null;
+  const dummy = async () => (dummyHash = dummyHash || (await hashPassword('no-such-user')));
 
-  async function pinLogin(req, res, body) {
-    const key = U.phoneKey(U.normalizePhone(body.mobile));
-    const pin = String(body.pin || '');
-    if (!key || !pin) throw new HttpError(400, 'Enter your mobile number and PIN.');
-    limiter.check(req, `pin:${key}`);
-    const user = salesByMobile(key);
-    if (!user || !user.active || !user.pin_hash) {
-      dummyHash = dummyHash || (await hashPassword('no-such-user'));
-      await verifyPassword(pin, dummyHash);
-      limiter.fail(req, `pin:${key}`);
-      throw new HttpError(401, 'Wrong mobile number or PIN.');
-    }
+  /**
+   * Checks a salesperson's PIN against their lock. Every try is counted before the slow check,
+   * so tries sent all at once can't slip past. Five wrong in a row lock the account; each lock in
+   * a row lasts twice as long (15 min, 30, 1 h ... up to a day). Returns true for the right PIN.
+   */
+  async function tryPin(user, pin) {
     if (user.pin_locked_until && user.pin_locked_until > U.nowIso()) throw lockedError(user.pin_locked_until);
-    // Count the try before checking it, so tries sent all at once can't slip past the limit.
     const tries = db.prepare('UPDATE users SET pin_fails = pin_fails + 1 WHERE id = ? RETURNING pin_fails').get(user.id).pin_fails;
     const lock = () => {
-      const until = new Date(Date.now() + PIN_LOCK_MINUTES * 60000).toISOString();
-      db.prepare('UPDATE users SET pin_fails = 0, pin_locked_until = ? WHERE id = ?').run(until, user.id);
+      const cur = db.prepare('SELECT pin_locks, pin_locked_until FROM users WHERE id = ?').get(user.id);
+      // Another try already locked it: don't lock twice for one burst.
+      if (cur.pin_locked_until && cur.pin_locked_until > U.nowIso()) return lockedError(cur.pin_locked_until);
+      const until = new Date(Date.now() + pinLockMinutes(cur.pin_locks) * 60000).toISOString();
+      db.prepare('UPDATE users SET pin_fails = 0, pin_locks = pin_locks + 1, pin_locked_until = ? WHERE id = ?').run(until, user.id);
       return lockedError(until);
     };
     if (tries > PIN_TRIES) throw lock();
-    if (!(await verifyPassword(pin, user.pin_hash))) {
-      limiter.fail(req, `pin:${key}`);
+    if (!(await verifyPin(pin, user.pin_hash, pinKey))) {
       if (tries >= PIN_TRIES) throw lock();
+      return false;
+    }
+    db.prepare('UPDATE users SET pin_fails = 0, pin_locks = 0, pin_locked_until = NULL WHERE id = ?').run(user.id);
+    // PINs set before the PIN key existed are re-hashed with it.
+    if (!isPepperedPin(user.pin_hash)) {
+      db.prepare('UPDATE users SET pin_hash = ? WHERE id = ?').run(await hashPin(pin, pinKey), user.id);
+    }
+    return true;
+  }
+
+  async function pinLogin(req, res, body) {
+    const key = U.phoneKey(U.normalizePhone(body.mobile));
+    const pin = String(body.pin || '').slice(0, 20);
+    if (!key || !pin) throw new HttpError(400, 'Enter your mobile number and PIN.');
+    limiter.hit(req, `pin:${key}`);
+    const user = salesByMobile(key);
+    if (!user || !user.active || !user.pin_hash) {
+      let ghost;
+      try {
+        ghost = ghostPins.hit(req, key);
+      } catch (err) {
+        throw err.until ? lockedError(new Date(err.until).toISOString()) : err;
+      }
+      await verifyPassword(pin, await dummy());
+      if (ghost.count >= PIN_TRIES) throw lockedError(new Date(ghost.until).toISOString());
       throw new HttpError(401, 'Wrong mobile number or PIN.');
     }
-    db.prepare('UPDATE users SET pin_fails = 0, pin_locked_until = NULL WHERE id = ?').run(user.id);
+    if (!(await tryPin(user, pin))) throw new HttpError(401, 'Wrong mobile number or PIN.');
     limiter.clear(req, `pin:${key}`);
     auth.startSession(req, res, user.id);
-    res.json({ user: publicUser(user) });
+    res.json({ user: publicUser(q.userById.get(user.id)) });
   }
 
   // =========================================================
@@ -457,15 +506,14 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
   // =========================================================
   api.post('/login', async (req, res) => {
     if (req.body?.mobile !== undefined) return pinLogin(req, res, req.body);
-    const username = String(req.body?.username || '').trim();
-    const password = String(req.body?.password || '');
-    limiter.check(req, username);
+    const username = String(req.body?.username || '').trim().slice(0, 64);
+    const password = String(req.body?.password || '').slice(0, 200);
+    // Counted before the slow check, so guesses sent all at once can't slip past the limit.
+    limiter.hit(req, username);
     const user = q.userByUsername.get(username);
-    const ok = user && user.active && (await verifyPassword(password, user.password_hash));
-    if (!ok) {
-      limiter.fail(req, username);
-      throw new HttpError(401, 'Wrong username or password.');
-    }
+    const usable = !!(user && user.active && String(user.password_hash).startsWith('scrypt$'));
+    const match = await verifyPassword(password, usable ? user.password_hash : await dummy());
+    if (!usable || !match) throw new HttpError(401, 'Wrong username or password.');
     limiter.clear(req, username);
     if (user.role !== 'admin') {
       throw new HttpError(403, 'Salespeople log in with their mobile number and PIN. Ask your admin for your PIN.');
@@ -490,9 +538,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     const { current, next } = req.body || {};
     const user = q.userById.get(req.user.id);
     if (user.role !== 'admin') throw new HttpError(400, 'You log in with a PIN. Change it under Change PIN.');
-    if (!(await verifyPassword(String(current || ''), user.password_hash))) {
+    // Someone holding an unlocked phone gets a few guesses, not unlimited ones.
+    limiter.hit(req, `me:${user.id}`);
+    if (!(await verifyPassword(String(current || '').slice(0, 200), user.password_hash))) {
       throw new HttpError(400, 'Current password is wrong.');
     }
+    limiter.clear(req, `me:${user.id}`);
     checkPasswordStrength(next);
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(next), user.id);
     // Sign out other devices.
@@ -505,13 +556,14 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     const { current, next } = req.body || {};
     const user = q.userById.get(req.user.id);
     if (user.role !== 'sales') throw new HttpError(400, 'Admins log in with a password. Change it under Change password.');
-    if (!user.pin_hash || !(await verifyPassword(String(current || ''), user.pin_hash))) {
+    // Wrong current PINs count toward the same lock as wrong PINs at login.
+    if (!user.pin_hash || !(await tryPin(user, String(current || '').slice(0, 20)))) {
       throw new HttpError(400, 'Current PIN is wrong.');
     }
     checkPin(next, user.mobile);
     if (next === current) throw new HttpError(400, 'Pick a PIN different from the current one.');
-    db.prepare('UPDATE users SET pin_hash = ?, pin_fails = 0, pin_locked_until = NULL WHERE id = ?').run(
-      await hashPassword(next),
+    db.prepare('UPDATE users SET pin_hash = ?, pin_fails = 0, pin_locks = 0, pin_locked_until = NULL WHERE id = ?').run(
+      await hashPin(next, pinKey),
       user.id
     );
     // Sign out other devices.
@@ -1028,7 +1080,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       if (!city) throw new HttpError(400, 'Choose the city this salesperson works in.');
       checkPin(b.pin, mobile);
       passwordHash = NO_PASSWORD;
-      pinHash = await hashPassword(b.pin);
+      pinHash = await hashPin(b.pin, pinKey);
       username = username || autoUsername(name);
     } else {
       mobile = b.mobile ? loginMobile(b.mobile) : null;
@@ -1049,6 +1101,11 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     if (!user) throw new HttpError(404, 'User not found.');
     const b = req.body || {};
     const changes = {};
+    const isSelf = user.id === req.user.id;
+    if (isSelf && b.password !== undefined) {
+      // Needs the current password, and signs out your other devices.
+      throw new HttpError(400, 'Change your own password from My account.');
+    }
     if (b.name !== undefined) {
       changes.name = str(b.name, 100);
       if (!changes.name) throw new HttpError(400, 'Name is required.');
@@ -1072,8 +1129,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     if (b.pin !== undefined) {
       if (role !== 'sales') throw new HttpError(400, 'Admins log in with a password, not a PIN.');
       checkPin(b.pin, mobile);
-      changes.pin_hash = await hashPassword(b.pin);
+      changes.pin_hash = await hashPin(b.pin, pinKey);
       changes.pin_fails = 0;
+      changes.pin_locks = 0;
       changes.pin_locked_until = null;
     }
     if (changes.role && changes.role !== user.role) {
@@ -1088,7 +1146,6 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
         changes.password_hash = NO_PASSWORD;
       }
     }
-    const isSelf = user.id === req.user.id;
     if (isSelf && (changes.active === 0 || changes.role === 'sales')) {
       throw new HttpError(400, "You can't deactivate or demote your own account.");
     }
@@ -1195,17 +1252,21 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
 }
 
 /** Creates the first admin account if the database has no users yet. */
-async function ensureAdmin(db, env = process.env) {
+async function ensureAdmin(db, env = process.env, { allowDemo = false } = {}) {
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
   if (count > 0) return null;
   const username = env.ADMIN_USERNAME || 'admin';
   let password = env.ADMIN_PASSWORD;
   let generated = false;
   if (!password) {
-    password = require('crypto').randomBytes(9).toString('base64url');
+    password = require('crypto').randomBytes(12).toString('base64url');
     generated = true;
   }
-  checkPasswordStrength(password);
+  try {
+    checkPasswordStrength(password, { allowDemo });
+  } catch (err) {
+    throw new Error(`ADMIN_PASSWORD: ${err.message}`);
+  }
   db.prepare(
     "INSERT INTO users (name, username, mobile, password_hash, role, active, created_at) VALUES (?, ?, NULL, ?, 'admin', 1, ?)"
   ).run(env.ADMIN_NAME || 'Admin', username, await hashPassword(password), U.nowIso());

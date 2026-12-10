@@ -1426,9 +1426,9 @@
     const active = users.filter((u) => u.active);
     const cities = [...new Set([...(state.meta.cities || []), ...users.map((u) => u.city).filter(Boolean)])].sort();
     const genPw = () => {
-      const a = new Uint8Array(6);
+      const a = new Uint8Array(10);
       crypto.getRandomValues(a);
-      return 'rite-' + [...a].map((b) => (b % 36).toString(36)).join('');
+      return 'rite-' + [...a].map((b) => (b % 32).toString(32)).join('');
     };
     // Same rule as the server: no 111111, 123456, 121212, 123123 or end of the mobile.
     const weakPin = (d, mobile) => {
@@ -1471,7 +1471,7 @@
             </div>
             <div data-for-role="admin" hidden>
               ${field('Username', html`<input class="input" name="username" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="e.g. suresh">`, { required: true })}
-              ${field('Password', html`<input class="input" name="password" minlength="8" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Admins log in with username and password, because they can see every lead. Share it with them; they can change it from My account.' })}
+              ${field('Password', html`<input class="input" name="password" minlength="12" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Admins log in with username and password, because they can see every lead. Share it with them; they can change it from My account.' })}
             </div>
             <div class="field"><button class="btn" type="submit">Add person</button></div>
           </form>
@@ -1506,7 +1506,7 @@
                 <span class="hint">${u.pin_locked ? 'Locked after too many wrong PINs. A new PIN unlocks it. ' : ''}They'll be signed out and need this PIN to log in.</span>
               </form>` : html`<form class="field" data-reset="${u.id}">
                 <span class="label">New password for ${u.name}</span>
-                <div class="row-2"><input class="input" name="password" minlength="8" value="${genPw()}" autocomplete="off"><button class="btn secondary" type="submit">Reset password</button></div>
+                <div class="row-2"><input class="input" name="password" minlength="12" value="${genPw()}" autocomplete="off"><button class="btn secondary" type="submit">Reset password</button></div>
                 <span class="hint">They'll be signed out and need this password to log in.</span>
               </form>`}
               ${u.lead_count ? html`<form class="field" data-move="${u.id}">
@@ -1659,7 +1659,7 @@
         ${u.role === 'admin' ? html`<details class="panel"><summary>Change password</summary><div class="inner">
           <form id="pw" novalidate>
             ${field('Current password', html`<input class="input" type="password" name="current" autocomplete="current-password" required>`)}
-            ${field('New password', html`<input class="input" type="password" name="next" autocomplete="new-password" minlength="8" required>`, { hint: 'At least 8 characters.' })}
+            ${field('New password', html`<input class="input" type="password" name="next" autocomplete="new-password" minlength="12" required>`, { hint: 'At least 12 characters. A short sentence is easiest to remember.' })}
             <div class="field"><button class="btn" type="submit">Change password</button></div>
           </form>
         </div></details>` : html`<details class="panel"><summary>Change PIN</summary><div class="inner">

@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { promisify } = require('util');
 const { HttpError, nowIso } = require('./util');
 
@@ -26,16 +28,70 @@ async function verifyPassword(password, stored) {
   return crypto.timingSafeEqual(key, expected);
 }
 
-function checkPasswordStrength(pw) {
-  if (typeof pw !== 'string' || pw.length < 8) {
-    throw new HttpError(400, 'Password must be at least 8 characters.');
+// Admin passwords guard every lead, so they must be long. Example values from the docs are refused.
+const PASSWORD_MIN = 12;
+const PLACEHOLDER_PASSWORDS = new Set(['change-me-now', 'changeme', 'password', 'admin-demo-1']);
+
+function checkPasswordStrength(pw, { allowDemo = false } = {}) {
+  if (typeof pw !== 'string' || pw.length < PASSWORD_MIN) {
+    throw new HttpError(400, `Password must be at least ${PASSWORD_MIN} characters.`);
   }
   if (pw.length > 200) throw new HttpError(400, 'Password is too long.');
+  const lower = pw.toLowerCase();
+  if (PLACEHOLDER_PASSWORDS.has(lower) && !(allowDemo && lower === 'admin-demo-1')) {
+    throw new HttpError(400, 'That is the example password from the setup guide. Choose your own.');
+  }
+  if (/^(.)\1+$/.test(pw)) throw new HttpError(400, 'That password is too easy to guess.');
 }
 
 // Salespeople log in with their mobile number and a 6-digit PIN.
 const PIN_TRIES = 5;
-const PIN_LOCK_MINUTES = 15;
+const PIN_LOCK_MINUTES = 15; // doubles with each lock in a row: 15 min, 30, 1 h, 2 h ... up to a day
+const PIN_LOCK_MAX_MINUTES = 24 * 60;
+const pinLockMinutes = (locksSoFar) => Math.min(PIN_LOCK_MAX_MINUTES, PIN_LOCK_MINUTES * 2 ** Math.min(locksSoFar, 10));
+
+/*
+ * PIN hashes mix in a secret key kept in a file beside the database, not in it.
+ * A 6-digit PIN has only a million values, so without the key anyone holding a
+ * copy of the database (an emailed backup) could try them all in about an hour.
+ */
+const PIN_KEY_FILE = 'pin-key.secret';
+
+/** Reads the PIN key next to the database file, creating it the first time. */
+function loadPinKey(dbFile) {
+  if (!dbFile || dbFile === ':memory:') return { key: crypto.randomBytes(32), created: true, file: null };
+  const file = path.join(path.dirname(path.resolve(dbFile)), PIN_KEY_FILE);
+  try {
+    const key = Buffer.from(fs.readFileSync(file, 'utf8').trim(), 'base64');
+    if (key.length >= 32) return { key, created: false, file };
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  const key = crypto.randomBytes(32);
+  try {
+    fs.writeFileSync(file, key.toString('base64') + '\n', { mode: 0o600, flag: 'wx' });
+  } catch (err) {
+    // Another process (the seed script, a second server) made it first: use theirs.
+    if (err.code === 'EEXIST') return { key: Buffer.from(fs.readFileSync(file, 'utf8').trim(), 'base64'), created: false, file };
+    throw err;
+  }
+  return { key, created: true, file };
+}
+
+const pepper = (pin, key) => crypto.createHmac('sha256', key).update(String(pin)).digest('base64');
+
+async function hashPin(pin, key) {
+  return 'p' + (await hashPassword(pepper(pin, key)));
+}
+
+/** Checks a PIN. Hashes made before the key existed ("scrypt$") still work; the caller re-hashes them. */
+async function verifyPin(pin, stored, key) {
+  const s = String(stored || '');
+  if (s.startsWith('pscrypt$')) return verifyPassword(pepper(pin, key), s.slice(1));
+  return verifyPassword(String(pin), s);
+}
+
+const isPepperedPin = (stored) => String(stored || '').startsWith('pscrypt$');
 
 /** True for PINs a stranger would try first: 111111, 123456, 654321, 121212, 123123, or the end of the mobile. */
 function weakPin(pin, mobile) {
@@ -69,7 +125,13 @@ function parseCookies(header) {
   if (!header) return out;
   for (const part of header.split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i <= 0) continue;
+    // A badly encoded cookie (from another site on the same domain, or a tampered one) is skipped, not fatal.
+    try {
+      out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    } catch {
+      /* ignore */
+    }
   }
   return out;
 }
@@ -155,35 +217,105 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-/** Simple in-memory limiter for failed logins: 10 failures per 15 minutes per IP+username. */
-function createLoginLimiter({ max = 10, windowMs = 15 * 60 * 1000 } = {}) {
-  const fails = new Map();
-  const key = (req, username) => `${req.ip}|${String(username || '').toLowerCase()}`;
+/*
+ * In-memory limiter for failed logins. Three counters, each over a fixed window:
+ *   - one account from one address   (perPair)
+ *   - one address, any account       (perIp)    stops one machine spraying many accounts
+ *   - one account, any address       (perAccount) stops many machines sharing out the guesses
+ * A try is counted before the slow password check, so tries sent all at once can't slip past.
+ */
+function createLoginLimiter({
+  perPair = 10,
+  perIp = 30,
+  perAccount = 50,
+  windowMs = 15 * 60 * 1000,
+  accountWindowMs = 60 * 60 * 1000,
+  maxEntries = 50000,
+} = {}) {
+  const counts = new Map();
+  let lastSweep = Date.now();
+  const norm = (account) => String(account || '').toLowerCase().slice(0, 64);
+  const keys = (req, account) => {
+    const a = norm(account);
+    return [
+      [`p|${req.ip}|${a}`, perPair, windowMs],
+      [`i|${req.ip}`, perIp, windowMs],
+      [`a|${a}`, perAccount, accountWindowMs],
+    ];
+  };
+
+  function sweep() {
+    const now = Date.now();
+    if (now - lastSweep < 60000 && counts.size < maxEntries) return;
+    lastSweep = now;
+    for (const [k, e] of counts) if (now >= e.until) counts.delete(k);
+    // Still too many: drop the oldest (Map keeps insertion order).
+    for (const k of counts.keys()) {
+      if (counts.size <= maxEntries) break;
+      counts.delete(k);
+    }
+  }
+
+  function live(k) {
+    const e = counts.get(k);
+    if (e && Date.now() >= e.until) {
+      counts.delete(k);
+      return null;
+    }
+    return e;
+  }
+
   return {
-    check(req, username) {
-      const k = key(req, username);
-      const e = fails.get(k);
-      if (e && Date.now() - e.first > windowMs) fails.delete(k);
-      const cur = fails.get(k);
-      if (cur && cur.count >= max) {
-        throw new HttpError(429, 'Too many wrong attempts. Try again in 15 minutes.');
+    /**
+     * Throws 429 if any counter is full; otherwise counts this try and returns the account's
+     * counter ({ count, until }). Call before checking the password.
+     */
+    hit(req, account) {
+      sweep();
+      const list = keys(req, account);
+      for (const [k, max] of list) {
+        const e = live(k);
+        if (e && e.count >= max) {
+          const min = Math.max(1, Math.ceil((e.until - Date.now()) / 60000));
+          const err = new HttpError(429, `Too many wrong attempts. Try again in ${min} minute${min === 1 ? '' : 's'}.`);
+          err.until = e.until;
+          throw err;
+        }
+      }
+      let last;
+      for (const [k, , win] of list) {
+        last = live(k) || { count: 0, until: Date.now() + win };
+        last.count++;
+        counts.set(k, last);
+      }
+      return { count: last.count, until: last.until };
+    },
+    /** After a successful login: forget this address's tries on this account. */
+    clear(req, account) {
+      const [[pair]] = keys(req, account);
+      const e = counts.get(pair);
+      counts.delete(pair);
+      // Give back the address-wide and account-wide tries this pair used.
+      if (e) {
+        for (const k of [`i|${req.ip}`, `a|${norm(account)}`]) {
+          const x = counts.get(k);
+          if (x) x.count = Math.max(0, x.count - e.count);
+        }
       }
     },
-    fail(req, username) {
-      const k = key(req, username);
-      const e = fails.get(k) || { count: 0, first: Date.now() };
-      e.count++;
-      fails.set(k, e);
-    },
-    clear(req, username) {
-      fails.delete(key(req, username));
-    },
+    size: () => counts.size,
   };
 }
 
 module.exports = {
+  PASSWORD_MIN,
   PIN_TRIES,
   PIN_LOCK_MINUTES,
+  pinLockMinutes,
+  loadPinKey,
+  hashPin,
+  verifyPin,
+  isPepperedPin,
   weakPin,
   checkPin,
   generatePin,

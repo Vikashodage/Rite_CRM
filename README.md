@@ -37,8 +37,9 @@ Works in any phone browser and can be added to the home screen like an app. One 
 **Logging in**
 - Salespeople log in with their mobile number and a 6-digit PIN. The admin sets the PIN when adding them (one is suggested) and can send the login details on WhatsApp in one tap. Salespeople can change their PIN from the Me page.
 - Easy-to-guess PINs are refused: 123456, 111111, patterns like 121212 or 123123, and the last digits of their own mobile number.
-- Five wrong PINs lock that account for 15 minutes. The admin sees "Locked" on the Team page, and setting a new PIN unlocks it straight away.
-- The admin logs in with a username and password, because an admin account can see every lead. "Admin? Log in with username and password" is under the login button.
+- Five wrong PINs lock that account for 15 minutes. Each lock in a row lasts twice as long (30 minutes, 1 hour, 2 hours … up to a day), so slow guessing gets nowhere. Wrong current PINs on Change PIN count too. The admin sees "Locked" on the Team page, and setting a new PIN unlocks it straight away. A salesperson who is already logged in isn't affected by a lock.
+- The admin logs in with a username and password of at least 12 characters, because an admin account can see every lead. "Admin? Log in with username and password" is under the login button.
+- Wrong logins are also limited per device and per account across devices, including guesses sent all at once.
 - Logins last 30 days on each phone, so people rarely type their PIN. Changing a PIN or deactivating someone signs them out everywhere.
 - No SMS or OTP service is needed, so there is nothing to register and no cost per login.
 
@@ -61,8 +62,10 @@ npm install
 ```
 
 ```bash
-ADMIN_PASSWORD='pick-a-strong-one' npm start
+ADMIN_PASSWORD='a-long-password-of-your-own' npm start
 ```
+
+The password must be at least 12 characters. Leave `ADMIN_PASSWORD` out and one is generated and printed once in the log.
 
 Open http://localhost:3000, tap "Admin? Log in with username and password", and log in as `admin` with that password. Add your salespeople from the **Team** tab: name, mobile number, city and PIN.
 
@@ -83,7 +86,7 @@ The team's phones need to reach it over HTTPS (also required for the GPS button)
 Example with Railway:
 1. Create a project from this GitHub repo.
 2. Add a volume mounted at `/data`.
-3. Set variables: `DB_FILE=/data/rite-crm.db`, `ADMIN_PASSWORD=<strong password>`, `NODE_ENV=production`.
+3. Set variables: `DB_FILE=/data/rite-crm.db`, `ADMIN_PASSWORD=<12+ characters of your own>`, `NODE_ENV=production`.
 4. Generate a domain and open it. Log in as `admin` (use the admin login link under the button).
 
 The Dockerfile works on any Docker host (a ₹500–1,000/month VPS is enough for a team of 20). Mount a volume at `/data`.
@@ -93,6 +96,8 @@ All settings are in [`.env.example`](.env.example).
 ## Backups
 
 Everything is in one file (`rite-crm.db`). From **Team → My account**, the admin can download a full backup. Do this weekly and keep it off the server (Google Drive, email to yourself). To restore, stop the app and replace the database file with the backup.
+
+**PIN key.** Next to the database the app keeps `pin-key.secret`. PINs are stored mixed with this key, so a leaked backup can't be used to work out anyone's PIN; the downloaded backup doesn't include it. If you move to a new server without this file, everything keeps working except salespeople's PINs: reset each one from **Team**. To avoid that, copy `pin-key.secret` once and keep it somewhere other than your backups (a password manager).
 
 ## Preview page (no server)
 
@@ -104,7 +109,7 @@ Everything is in one file (`rite-crm.db`). From **Team → My account**, the adm
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout, easy PINs refused, role changes), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin

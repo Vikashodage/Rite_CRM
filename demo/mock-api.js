@@ -386,20 +386,40 @@
   const routes = [];
   const route = (method, pattern, fn) => routes.push([method, pattern, fn]);
 
+  // Same rules as the server: five wrong PINs in a row lock the account, and each lock in a row
+  // lasts twice as long (15 min, 30, 1 h ... up to a day). Wrong current PINs on Change PIN count too.
+  const tryPin = (u, pin) => {
+    const locked = () => {
+      const min = Math.max(1, Math.ceil((u.locked - Date.now()) / 60000));
+      const wait = min < 90 ? `${min} minute${min === 1 ? '' : 's'}` : `${Math.ceil(min / 60)} hours`;
+      return new E(429, `Too many wrong PINs. Try again in ${wait}, or ask your admin to reset your PIN.`);
+    };
+    if (u.locked > Date.now()) throw locked();
+    if (u.pin !== String(pin)) {
+      if (++u.fails >= 5) {
+        u.locked = Date.now() + Math.min(24 * 60, 15 * 2 ** Math.min(u.locks || 0, 10)) * 60000;
+        u.fails = 0;
+        u.locks = (u.locks || 0) + 1;
+        throw locked();
+      }
+      return false;
+    }
+    Object.assign(u, { fails: 0, locks: 0, locked: 0 });
+    return true;
+  };
+  const checkPassword = (pw) => {
+    if (!pw || pw.length < 12) throw new E(400, 'Password must be at least 12 characters.');
+    if (['change-me-now', 'changeme', 'password', 'admin-demo-1'].includes(pw.toLowerCase())) throw new E(400, 'That is the example password from the setup guide. Choose your own.');
+    if (/^(.)\1+$/.test(pw)) throw new E(400, 'That password is too easy to guess.');
+  };
+
   route('POST', /^\/login$/, (q, b) => {
     if (b.mobile !== undefined) {
       const k = key10(normPhone(b.mobile));
       if (!k || !b.pin) throw new E(400, 'Enter your mobile number and PIN.');
       const u = db.users.find((x) => x.role === 'sales' && x.mobile && key10(x.mobile) === k);
       if (!u || !u.active || !u.pin) throw new E(401, 'Wrong mobile number or PIN.');
-      const locked = () => new E(429, `Too many wrong PINs. Try again in ${Math.max(1, Math.ceil((u.locked - Date.now()) / 60000))} minutes, or ask your admin to reset your PIN.`);
-      if (u.locked > Date.now()) throw locked();
-      if (u.pin !== String(b.pin)) {
-        if (++u.fails >= 5) { u.fails = 0; u.locked = Date.now() + 15 * 60000; throw locked(); }
-        throw new E(401, 'Wrong mobile number or PIN.');
-      }
-      u.fails = 0;
-      u.locked = 0;
+      if (!tryPin(u, b.pin)) throw new E(401, 'Wrong mobile number or PIN.');
       db.me = u.id;
       return { user: pub(u) };
     }
@@ -414,7 +434,7 @@
   route('POST', /^\/me\/pin$/, (q, b) => {
     const u = me();
     if (u.role !== 'sales') throw new E(400, 'Admins log in with a password. Change it under Change password.');
-    if (!u.pin || b.current !== u.pin) throw new E(400, 'Current PIN is wrong.');
+    if (!u.pin || !tryPin(u, b.current)) throw new E(400, 'Current PIN is wrong.');
     checkPin(b.next, u.mobile);
     if (b.next === b.current) throw new E(400, 'Pick a PIN different from the current one.');
     u.pin = b.next;
@@ -424,7 +444,7 @@
     const u = me();
     if (u.role !== 'admin') throw new E(400, 'You log in with a PIN. Change it under Change PIN.');
     if (b.current !== u.password) throw new E(400, 'Current password is wrong.');
-    if (!b.next || b.next.length < 8) throw new E(400, 'Password must be at least 8 characters.');
+    checkPassword(b.next);
     u.password = b.next;
     return { ok: true };
   });
@@ -711,7 +731,7 @@
       id = addUser(name, username || autoUsername(name), null, role, mobile, city, b.pin);
     } else {
       const mobile = b.mobile ? loginMobile(b.mobile) : null;
-      if (!b.password || b.password.length < 8) throw new E(400, 'Password must be at least 8 characters.');
+      checkPassword(b.password);
       id = addUser(name, username, b.password, role, mobile, city, null);
     }
     return { user: pub(db.users.find((u) => u.id === id)) };
@@ -720,6 +740,7 @@
     const a = admin();
     const u = db.users.find((x) => x.id === Number(id));
     if (!u) throw new E(404, 'User not found.');
+    if (u.id === a.id && b.password !== undefined) throw new E(400, 'Change your own password from My account.');
     if (u.id === a.id && (b.active === false || b.role === 'sales')) throw new E(400, "You can't deactivate or demote your own account.");
     const role = b.role !== undefined ? (b.role === 'admin' ? 'admin' : 'sales') : u.role;
     const c = {};
@@ -731,13 +752,13 @@
     }
     if (b.password !== undefined) {
       if (role !== 'admin') throw new E(400, 'Salespeople log in with a PIN, not a password.');
-      if (!b.password || b.password.length < 8) throw new E(400, 'Password must be at least 8 characters.');
+      checkPassword(b.password);
       c.password = b.password;
     }
     if (b.pin !== undefined) {
       if (role !== 'sales') throw new E(400, 'Admins log in with a password, not a PIN.');
       checkPin(b.pin, mobile);
-      Object.assign(c, { pin: b.pin, fails: 0, locked: 0 });
+      Object.assign(c, { pin: b.pin, fails: 0, locks: 0, locked: 0 });
     }
     if (role !== u.role) {
       if (role === 'admin') {

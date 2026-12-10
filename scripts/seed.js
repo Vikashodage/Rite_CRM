@@ -8,7 +8,7 @@
 const path = require('path');
 const { openDb } = require('../src/db');
 const { ensureAdmin } = require('../src/app');
-const { hashPassword } = require('../src/auth');
+const { hashPin, loadPinKey } = require('../src/auth');
 const U = require('../src/util');
 const SAMPLE = require('../demo/sample-data');
 
@@ -19,7 +19,12 @@ async function main() {
     console.error('This database already has leads. Seeding is only for an empty database.');
     process.exit(1);
   }
-  await ensureAdmin(db, { ...process.env, ADMIN_PASSWORD: process.env.ADMIN_PASSWORD || 'admin-demo-1' });
+  await ensureAdmin(
+    db,
+    { ...process.env, ADMIN_PASSWORD: process.env.ADMIN_PASSWORD || 'admin-demo-1' },
+    { allowDemo: !process.env.ADMIN_PASSWORD }
+  );
+  const pinKey = loadPinKey(file).key;
   const now = U.nowIso();
   const ids = {};
   for (const u of SAMPLE.users) {
@@ -30,7 +35,7 @@ async function main() {
           .prepare(
             "INSERT INTO users (name, username, mobile, city, password_hash, pin_hash, role, active, created_at) VALUES (?, ?, ?, ?, 'pin-only', ?, 'sales', 1, ?)"
           )
-          .run(u.name, u.username, u.mobile, u.city, await hashPassword(u.pin), now).lastInsertRowid;
+          .run(u.name, u.username, u.mobile, u.city, await hashPin(u.pin, pinKey), now).lastInsertRowid;
   }
   const cityOf = Object.fromEntries(SAMPLE.users.map((u) => [u.username, u.city]));
 

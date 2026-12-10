@@ -4,6 +4,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { openDb } = require('../src/db');
 const { createApp, ensureAdmin } = require('../src/app');
+const { createLoginLimiter, hashPin, verifyPin, hashPassword } = require('../src/auth');
 const U = require('../src/util');
 
 let server;
@@ -26,14 +27,14 @@ after(() => {
 });
 
 /** Minimal client that keeps its own session cookie. */
-function client() {
+function client(at) {
   let cookie = '';
-  async function call(method, path, body, { csrf = true } = {}) {
-    const headers = {};
+  async function call(method, path, body, { csrf = true, headers: extra = {} } = {}) {
+    const headers = { ...extra };
     if (cookie) headers.Cookie = cookie;
     if (csrf) headers['X-Requested-With'] = 'rite-crm';
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const res = await fetch(base + '/api' + path, {
+    const res = await fetch((at || base) + '/api' + path, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -566,4 +567,193 @@ test('upgrading a version-1 database keeps leads and visit history', () => {
   db2.prepare("UPDATE leads SET status = 'onboarded' WHERE id = 7").run();
   assert.throws(() => db2.prepare("UPDATE leads SET status = 'setup_done' WHERE id = 7").run(), /CHECK/);
   db2.close();
+});
+
+/** A separate server with its own database and login limits, for tests that use up the limits. */
+async function freshServer(opts = {}) {
+  const fdb = openDb(':memory:');
+  await ensureAdmin(fdb, { ADMIN_USERNAME: 'boss', ADMIN_PASSWORD: 'boss-password-1' });
+  const app = createApp({ db: fdb, ...opts });
+  const srv = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const at = `http://127.0.0.1:${srv.address().port}`;
+  const boss = client(at);
+  await boss.login('boss', 'boss-password-1');
+  return { db: fdb, at, boss, close: () => (srv.close(), fdb.close()) };
+}
+
+test('login limiter: per address, per account across addresses, long names, bounded memory', () => {
+  const L = createLoginLimiter();
+  const req = (ip) => ({ ip });
+  // One address trying many accounts.
+  for (let i = 0; i < 30; i++) L.hit(req('1.1.1.1'), `user${i}`);
+  assert.throws(() => L.hit(req('1.1.1.1'), 'user99'), /Too many wrong attempts/);
+  // Many addresses sharing out guesses on one account.
+  for (let i = 0; i < 50; i++) L.hit(req(`2.0.0.${i}`), 'admin');
+  assert.throws(() => L.hit(req('3.3.3.3'), 'admin'), /Too many wrong attempts/);
+  // Huge usernames are cut, so they neither grow memory nor dodge the account limit.
+  const L2 = createLoginLimiter();
+  const big = 'x'.repeat(100000);
+  for (let i = 0; i < 10; i++) L2.hit(req('4.4.4.4'), big + i);
+  assert.throws(() => L2.hit(req('4.4.4.4'), big + 'z'), /Too many/);
+  assert.ok(L2.size() <= 3);
+  // The table never grows past its cap.
+  const L3 = createLoginLimiter({ maxEntries: 100 });
+  for (let i = 0; i < 2000; i++) L3.hit(req(`5.${i >> 8}.${i & 255}.1`), `a${i}`);
+  assert.ok(L3.size() <= 103, String(L3.size()));
+  // A successful login gives back that address's tries.
+  const L4 = createLoginLimiter();
+  for (let i = 0; i < 9; i++) L4.hit(req('6.6.6.6'), 'boss');
+  L4.clear(req('6.6.6.6'), 'boss');
+  for (let i = 0; i < 10; i++) L4.hit(req('6.6.6.6'), 'boss');
+});
+
+test('admin password guesses sent all at once are still limited', async () => {
+  const f = await freshServer();
+  try {
+    const c = client(f.at);
+    const burst = await Promise.all(
+      Array.from({ length: 25 }, (_, i) => c.post('/login', { username: 'boss', password: `guess-number-${i}` }))
+    );
+    const wrong = burst.filter((r) => r.status === 401).length;
+    assert.ok(wrong <= 10, burst.map((r) => r.status).join(','));
+    assert.equal(burst.filter((r) => r.status === 429).length, 25 - wrong);
+    assert.equal((await c.post('/login', { username: 'boss', password: 'boss-password-1' })).status, 429);
+    // An unknown username takes about as long as a real one, so it doesn't reveal which exist.
+    const time = async (username) => {
+      const t = performance.now();
+      await client(f.at).post('/login', { username, password: 'wrong-password-1' });
+      return performance.now() - t;
+    };
+    const unknown = await time('nobody-here');
+    assert.ok(unknown > 5, `unknown username answered in ${unknown.toFixed(1)} ms`);
+  } finally {
+    f.close();
+  }
+});
+
+test('each PIN lock in a row lasts twice as long; the right PIN clears it', async () => {
+  const f = await freshServer();
+  try {
+    const u = await f.boss.post('/users', { name: 'Esha', mobile: '9811100011', city: 'Pune', pin: '582914' });
+    const id = u.data.user.id;
+    const c = client(f.at);
+    for (let i = 0; i < 4; i++) await c.post('/login', { mobile: '9811100011', pin: '000101' });
+    assert.match((await c.post('/login', { mobile: '9811100011', pin: '000101' })).data.error, /15 minutes/);
+    // Three locks already in a row: the next one is 15 × 2³ = 2 hours.
+    f.db.prepare("UPDATE users SET pin_locks = 3, pin_fails = 4, pin_locked_until = '2000-01-01' WHERE id = ?").run(id);
+    assert.match((await c.post('/login', { mobile: '9811100011', pin: '000101' })).data.error, /2 hours/);
+    assert.equal(f.db.prepare('SELECT pin_locks FROM users WHERE id = ?').get(id).pin_locks, 4);
+    f.db.prepare("UPDATE users SET pin_locked_until = '2000-01-01' WHERE id = ?").run(id);
+    await client(f.at).pinLogin('9811100011', '582914');
+    const row = f.db.prepare('SELECT pin_locks, pin_fails, pin_locked_until FROM users WHERE id = ?').get(id);
+    assert.deepEqual({ ...row }, { pin_locks: 0, pin_fails: 0, pin_locked_until: null });
+    // Never more than a day.
+    f.db.prepare("UPDATE users SET pin_locks = 40, pin_fails = 4 WHERE id = ?").run(id);
+    assert.match((await client(f.at).post('/login', { mobile: '9811100011', pin: '000101' })).data.error, /24 hours/);
+  } finally {
+    f.close();
+  }
+});
+
+test('a number that is not a salesperson locks the same way', async () => {
+  const f = await freshServer();
+  try {
+    const c = client(f.at);
+    for (let i = 0; i < 4; i++) assert.equal((await c.post('/login', { mobile: '9800000099', pin: '000101' })).status, 401);
+    const fifth = await c.post('/login', { mobile: '9800000099', pin: '000101' });
+    assert.equal(fifth.status, 429);
+    assert.match(fifth.data.error, /Too many wrong PINs.*ask your admin to reset your PIN/);
+  } finally {
+    f.close();
+  }
+});
+
+test('wrong current PINs on Change PIN count toward the lock', async () => {
+  const f = await freshServer();
+  try {
+    await f.boss.post('/users', { name: 'Farah', mobile: '9811100022', city: 'Pune', pin: '582914' });
+    const c = client(f.at);
+    await c.pinLogin('9811100022', '582914');
+    for (let i = 0; i < 4; i++) {
+      assert.match((await c.post('/me/pin', { current: '000101', next: '305829' })).data.error, /Current PIN is wrong/);
+    }
+    assert.equal((await c.post('/me/pin', { current: '000101', next: '305829' })).status, 429);
+    assert.equal((await client(f.at).post('/login', { mobile: '9811100022', pin: '582914' })).status, 429);
+  } finally {
+    f.close();
+  }
+});
+
+test('wrong current admin passwords are limited too', async () => {
+  const f = await freshServer();
+  try {
+    for (let i = 0; i < 10; i++) {
+      assert.equal((await f.boss.post('/me/password', { current: `wrong-${i}`, next: 'boss-password-9' })).status, 400);
+    }
+    assert.equal((await f.boss.post('/me/password', { current: 'boss-password-1', next: 'boss-password-9' })).status, 429);
+  } finally {
+    f.close();
+  }
+});
+
+test('PINs are stored with a key kept outside the database', async () => {
+  const f = await freshServer();
+  try {
+    const u = await f.boss.post('/users', { name: 'Gita', mobile: '9811100033', city: 'Pune', pin: '582914' });
+    const stored = () => f.db.prepare('SELECT pin_hash FROM users WHERE id = ?').get(u.data.user.id).pin_hash;
+    assert.match(stored(), /^pscrypt\$/);
+    // Without the key, the database copy is useless for guessing.
+    const k1 = require('crypto').randomBytes(32);
+    const k2 = require('crypto').randomBytes(32);
+    const h = await hashPin('582914', k1);
+    assert.equal(await verifyPin('582914', h, k1), true);
+    assert.equal(await verifyPin('582914', h, k2), false);
+    // PINs set before the key existed still work, and are re-stored with it.
+    f.db.prepare('UPDATE users SET pin_hash = ? WHERE id = ?').run(await hashPassword('582914'), u.data.user.id);
+    await client(f.at).pinLogin('9811100033', '582914');
+    assert.match(stored(), /^pscrypt\$/);
+    await client(f.at).pinLogin('9811100033', '582914');
+  } finally {
+    f.close();
+  }
+});
+
+test('admin passwords: 12+ characters, no example values, not reset from the Team page for yourself', async () => {
+  const f = await freshServer();
+  try {
+    const add = (password) => f.boss.post('/users', { name: 'Hari', role: 'admin', username: 'hari', password });
+    assert.match((await add('eleven-char')).data.error, /at least 12 characters/);
+    assert.match((await add('change-me-now')).data.error, /example password/);
+    assert.match((await add('aaaaaaaaaaaaaa')).data.error, /too easy/);
+    assert.equal((await add('hari-password-1')).status, 201);
+    const me = (await f.boss.get('/me')).data.user.id;
+    assert.match((await f.boss.patch(`/users/${me}`, { password: 'boss-password-7' })).data.error, /My account/);
+    await assert.rejects(ensureAdmin(openDb(':memory:'), { ADMIN_PASSWORD: 'change-me-now' }), /ADMIN_PASSWORD: That is the example password/);
+    await assert.rejects(ensureAdmin(openDb(':memory:'), { ADMIN_PASSWORD: 'short-pw' }), /at least 12/);
+    assert.ok(await ensureAdmin(openDb(':memory:'), { ADMIN_PASSWORD: 'admin-demo-1' }, { allowDemo: true }));
+    const gen = await ensureAdmin(openDb(':memory:'), {});
+    assert.ok(gen.generated && gen.password.length >= 12);
+  } finally {
+    f.close();
+  }
+});
+
+test('a badly encoded cookie is ignored, HSTS on HTTPS, gzip for app code', async () => {
+  const c = client();
+  const r = await c.get('/me', { headers: { Cookie: 'rite_sid=%E0%A4%A; other=1' } });
+  assert.equal(r.status, 401);
+  const js = await fetch(base + '/app.js', { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(js.headers.get('content-encoding'), 'gzip');
+  assert.equal(js.headers.get('strict-transport-security'), null, 'not on plain HTTP');
+  process.env.TRUST_PROXY = '1';
+  const f = await freshServer();
+  delete process.env.TRUST_PROXY;
+  try {
+    const h = await fetch(f.at + '/', { headers: { 'X-Forwarded-Proto': 'https' } });
+    assert.equal(h.headers.get('strict-transport-security'), 'max-age=31536000');
+  } finally {
+    f.close();
+  }
 });
