@@ -375,6 +375,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .stamp .d { font-size: 1.5rem; }
 .stamp .m { font-size: .85rem; letter-spacing: .02em; }
 .stamp .k { font-size: .72rem; margin-top: 2px; opacity: .85; }
+.stamp .t { font-size: .72rem; margin-top: 2px; letter-spacing: .02em; }
 .stamp.is-late { color: var(--late); }
 .stamp.is-today { color: var(--due); }
 .stamp.is-none { color: var(--lost); border-style: dashed; }
@@ -382,6 +383,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .stamp.big .d { font-size: 2.3rem; }
 .stamp.big .m { font-size: 1.05rem; }
 .stamp.big .k { font-size: .9rem; }
+.stamp.big .t { font-size: .95rem; }
 
 /* ---------- buttons ---------- */
 
@@ -656,6 +658,55 @@ select.input {
 .status.s-converted { background: #e2f3ea; color: var(--won); }
 .status.s-not_interested { background: #eceef2; color: var(--lost); }
 .status.s-interested { background: var(--due-wash); color: var(--due); }
+.status.s-quotation_sent { background: #efe7fb; color: #5b2a9c; }
+.status.s-setup_done { background: var(--won); color: #fff; }
+
+/* ---------- pipeline strip on Home ---------- */
+
+.pipe {
+  list-style: none;
+  margin: 0;
+  padding: 12px 16px 16px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  background: var(--paper);
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+}
+.pipe-step {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1.5px solid var(--rule);
+  border-top: 4px solid var(--ink);
+  border-radius: 8px;
+  color: var(--text);
+  text-decoration: none;
+  min-height: 64px;
+}
+.pipe-step:hover { background: var(--ink-wash); }
+.pipe-step .n { font-family: var(--stamp-font); font-weight: 600; font-size: 1.7rem; line-height: 1; color: var(--ink); }
+.pipe-step .l { font-size: .85rem; line-height: 1.2; color: var(--muted); }
+.pipe-step.s-interested { border-top-color: var(--due-bar); }
+.pipe-step.s-quotation_sent { border-top-color: #7a4bc4; }
+.pipe-step.s-converted, .pipe-step.s-setup_done { border-top-color: var(--won); }
+.pipe-step.s-converted .n, .pipe-step.s-setup_done .n { color: var(--won); }
+.pipe-step.s-not_interested { border-top-color: #b6bbc6; }
+.pipe-step.s-not_interested .n { color: var(--lost); }
+@media (min-width: 900px) {
+  .pipe { grid-template-columns: repeat(6, 1fr); border: 1px solid var(--rule); border-radius: var(--radius); }
+}
+
+/* ---------- lead form bits ---------- */
+
+.input-short { max-width: 9rem; }
+.city-line { margin-bottom: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-weight: 700; }
+.city-line .label { width: 100%; font-weight: 700; }
+.city-line .muted { font-weight: 400; }
+.step-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.step-chips .chip { min-height: 40px; }
 
 .next-box {
   display: flex;

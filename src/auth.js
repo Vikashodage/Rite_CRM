@@ -63,7 +63,7 @@ function createAuth(db) {
       'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)'
     ),
     getSession: db.prepare(`
-      SELECT s.token_hash, s.expires_at, u.id, u.name, u.username, u.mobile, u.role, u.active
+      SELECT s.token_hash, s.expires_at, u.id, u.name, u.username, u.mobile, u.role, u.city, u.active
       FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?`),
     touchSession: db.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?'),
@@ -101,7 +101,14 @@ function createAuth(db) {
       q.touchSession.run(new Date(Date.now() + SESSION_DAYS * 864e5).toISOString(), hash);
       res.setHeader('Set-Cookie', cookieString(req, token, SESSION_DAYS * 86400));
     }
-    req.user = { id: row.id, name: row.name, username: row.username, mobile: row.mobile, role: row.role };
+    req.user = {
+      id: row.id,
+      name: row.name,
+      username: row.username,
+      mobile: row.mobile,
+      role: row.role,
+      city: row.city || null,
+    };
     next();
   }
 

@@ -28,7 +28,7 @@
       configurable: true,
       value: {
         getCurrentPosition(ok) {
-          setTimeout(() => ok({ coords: { latitude: 18.5074 + Math.random() / 200, longitude: 73.8077 + Math.random() / 200, accuracy: 18 } }), 600);
+          setTimeout(() => ok({ coords: { latitude: 19.1176 + Math.random() / 200, longitude: 72.9060 + Math.random() / 200, accuracy: 18 } }), 600);
         },
       },
     });
@@ -89,61 +89,74 @@
     return p;
   }
 
-  const STATUSES = ['new', 'interested', 'converted', 'not_interested'];
+  const STATUSES = ['new', 'interested', 'quotation_sent', 'converted', 'setup_done', 'not_interested'];
   const MET = ['owner', 'manager', 'staff', 'other'];
-  const TYPES = ['Retail shop', 'Wholesaler', 'Distributor', 'Kirana / grocery', 'Medical / pharmacy', 'Restaurant / hotel', 'Hardware', 'Electronics', 'Clothing / textiles', 'Salon / beauty', 'Office / company', 'Other'];
+  const TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
+  const PHONES = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
+  const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const clean = (v) => (v ? v.replace(/\s+/g, ' ') : v);
+  const same = (a, b) => (a || '').toLowerCase() === (b || '').toLowerCase();
+  const prettyTime = (t) => {
+    const [h, m] = t.split(':').map(Number);
+    return `${h % 12 || 12}${m ? ':' + String(m).padStart(2, '0') : ''} ${h < 12 ? 'am' : 'pm'}`;
+  };
+  const when = (d, t) => pretty(d) + (t ? ` ${prettyTime(t)}` : '');
 
-  // ---------- sample data ----------
+  // ---------- sample data (demo/sample-data.js) ----------
   const db = { users: [], leads: [], acts: [], me: null, n: { u: 0, l: 0, a: 0 } };
-  const addUser = (name, username, password, role, mobile) => {
-    const u = { id: ++db.n.u, name, username, password, role, mobile, active: 1, created_at: nowIso() };
+  const addUser = (name, username, password, role, mobile, city) => {
+    const u = { id: ++db.n.u, name, username, password, role, mobile, city: city || null, active: 1, created_at: nowIso() };
     db.users.push(u);
     return u.id;
   };
-  (function seed() {
-    addUser('Admin', 'admin', 'admin-demo-1', 'admin', null);
-    const ravi = addUser('Ravi Patil', 'ravi', 'ravi-demo-1', 'sales', '9822000001');
-    const priya = addUser('Priya Deshmukh', 'priya', 'priya-demo-1', 'sales', '9822000002');
-    const t = today();
-    const d = (n) => addDays(t, n);
-    const rows = [
-      [ravi, 'Sharma Electricals', 'Electronics', 'Pune', 'Kothrud', 'Rakesh Sharma', '9822011111', 'Wants a demo of the billing software. Asked to call after the 12th.', 'interested', d(0), 'call', 'Confirm demo time', -2],
-      [ravi, 'Shree Ganesh Kirana', 'Kirana / grocery', 'Pune', 'Karve Nagar', 'Mahesh Kulkarni', '9822011112', 'Owner was busy. Manager said come back on Friday morning.', 'new', d(0), 'visit', 'Meet owner before 11 am', -3],
-      [ravi, 'Om Sai Medical', 'Medical / pharmacy', 'Pune', 'Warje', 'Sunil Jadhav', '9822011113', 'Using a competitor, contract ends next month. Send rates on WhatsApp.', 'interested', d(1), 'call', 'Share rate card', -1],
-      [ravi, 'Hotel Annapurna', 'Restaurant / hotel', 'Pune', 'Deccan', 'Vijay Shetty', '9822011114', 'Interested in 3 counters. Needs approval from partner.', 'interested', d(1), 'visit', 'Bring printed quote', -4],
-      [ravi, 'Patil Hardware', 'Hardware', 'Pune', 'Kothrud', 'Anil Patil', '9822011115', 'Asked for a callback in the evening.', 'new', d(-2), 'call', null, -6],
-      [ravi, 'Gupta Garments', 'Clothing / textiles', 'Pune', 'Laxmi Road', 'Rajesh Gupta', '9822011116', 'Signed up for the annual plan.', 'converted', null, null, null, -8],
-      [ravi, 'New Bharat Traders', 'Wholesaler', 'Pune', 'Market Yard', 'Imran Shaikh', '9822011117', 'Wants pricing for 5 branches.', 'interested', d(3), 'visit', 'Meet accounts head', -1],
-      [ravi, 'Look Smart Salon', 'Salon / beauty', 'Pune', 'Aundh', 'Neha Joshi', '9822011118', 'Not interested right now, already has software.', 'not_interested', null, null, null, -5],
-      [ravi, 'Kothari Paints', 'Hardware', 'Pune', 'Bibwewadi', 'Sanjay Kothari', '9822011119', 'Asked to visit again with a sample report.', 'interested', d(2), 'visit', 'Carry sample report', 0],
-      [priya, 'Mahalaxmi Sweets', 'Retail shop', 'Mumbai', 'Dadar', 'Prakash More', '9833011111', 'Will decide after Diwali rush. Call next week.', 'new', d(0), 'call', null, -7],
-      [priya, 'City Mobile Gallery', 'Electronics', 'Mumbai', 'Andheri West', 'Farhan Khan', '9833011112', 'Needs inventory module, asked for a demo at the shop.', 'interested', d(1), 'visit', 'Laptop demo', -2],
-      [priya, 'Swami Distributors', 'Distributor', 'Mumbai', 'Bhiwandi', 'Kiran Shah', '9833011113', 'Spoke to manager, owner travelling.', 'new', d(-1), 'visit', 'Owner back on Monday', -9],
-      [priya, 'Fresh Mart', 'Kirana / grocery', 'Mumbai', 'Borivali', 'Deepak Rao', '9833011114', 'Interested, comparing two quotes.', 'interested', d(4), 'call', null, -3],
-      [priya, 'Royal Bakery', 'Retail shop', 'Mumbai', 'Bandra', 'Joseph D’Souza', '9833011115', 'Liked the demo video. Wants a call tomorrow.', 'interested', d(1), 'call', null, 0],
-    ];
-    for (const [owner, name, type, city, area, person, mobile, comment, status, next, nextType, note, ago] of rows) {
-      const date = d(ago);
-      const l = blankLead({
-        owner_id: owner, business_name: name, business_type: type, status, city, area,
-        owner_name: person, owner_mobile: mobile, next_followup_date: next, next_followup_type: nextType,
-        next_followup_note: note, last_contact_date: date, created_by: owner, created_date: date,
-      });
-      db.leads.push(l);
-      db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: owner, kind: 'visit', date, met_with: 'owner', met_name: person, comment, status_after: status, next_followup_date: next, next_followup_type: nextType, next_followup_note: note, latitude: null, longitude: null, created_at: nowIso() });
-    }
-  })();
-
   function blankLead(v) {
     const now = nowIso();
     return {
-      id: ++db.n.l, owner_id: null, business_name: null, business_type: null, status: 'new', city: null, area: null,
-      address: null, latitude: null, longitude: null, owner_name: null, owner_mobile: null, manager_name: null,
-      manager_mobile: null, staff_name: null, staff_mobile: null, next_followup_date: null, next_followup_type: null,
-      next_followup_note: null, last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
+      id: ++db.n.l, owner_id: null, business_name: null, business_type: null, outlets: null, status: 'new', city: null,
+      area: null, sub_area: null, address: null, latitude: null, longitude: null, owner_name: null, owner_mobile: null,
+      manager_name: null, manager_mobile: null, staff_name: null, staff_mobile: null, business_mobile: null,
+      next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null,
+      last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
       ...v,
     };
   }
+  (function seed() {
+    const S = window.RITE_SAMPLE;
+    addUser('Admin', 'admin', 'admin-demo-1', 'admin', null, null);
+    const ids = {};
+    const cityOf = {};
+    for (const u of S.users) {
+      ids[u.username] = addUser(u.name, u.username, u.password, 'sales', u.mobile, u.city);
+      cityOf[u.username] = u.city;
+    }
+    const t = today();
+    const fu = (v) => ({
+      next_followup_date: v.next ? addDays(t, v.next.in) : null,
+      next_followup_time: (v.next && v.next.time) || null,
+      next_followup_type: v.next ? v.next.type : null,
+      next_followup_note: (v.next && v.next.note) || null,
+    });
+    for (const s of S.leads) {
+      const owner = ids[s.by];
+      const first = s.visits[0];
+      const last = s.visits[s.visits.length - 1];
+      const pair = (k) => (s[k] ? { [`${k}_name`]: s[k][0], [`${k}_mobile`]: s[k][1] } : {});
+      const l = blankLead({
+        owner_id: owner, business_name: s.name, business_type: s.type, outlets: s.outlets || null, status: last.status,
+        city: cityOf[s.by], area: s.area, sub_area: s.sub_area, address: s.address || null,
+        ...pair('owner'), ...pair('manager'), ...pair('staff'), business_mobile: s.business || null,
+        ...fu(last), last_contact_date: addDays(t, last.ago), created_by: owner, created_date: addDays(t, first.ago),
+      });
+      db.leads.push(l);
+      for (const v of s.visits) {
+        db.acts.push({
+          id: ++db.n.a, lead_id: l.id, user_id: owner, kind: v.kind, date: addDays(t, v.ago), met_with: v.met,
+          met_name: s[v.met] ? s[v.met][0] : null, comment: v.said, status_after: v.status, ...fu(v),
+          latitude: null, longitude: null, created_at: nowIso(),
+        });
+      }
+    }
+  })();
 
   // ---------- access rules ----------
   const me = () => {
@@ -179,13 +192,40 @@
   };
   const history = (l) =>
     db.acts.filter((a) => a.lead_id === l.id).sort(byNew).map((a) => ({ ...a, user_name: (db.users.find((u) => u.id === a.user_id) || {}).name }));
-  const pub = (u) => ({ id: u.id, name: u.name, username: u.username, mobile: u.mobile, role: u.role, active: !!u.active, created_at: u.created_at });
-  const fuSort = (a, b) =>
-    a.next_followup_date !== b.next_followup_date
-      ? (a.next_followup_date < b.next_followup_date ? -1 : 1)
-      : a.next_followup_type !== b.next_followup_type
-        ? (a.next_followup_type === 'visit' ? -1 : 1)
-        : a.business_name.localeCompare(b.business_name);
+  const pub = (u) => ({ id: u.id, name: u.name, username: u.username, mobile: u.mobile, role: u.role, city: u.city || null, active: !!u.active, created_at: u.created_at });
+  // Date, then time (no time last), then visits before calls, then name.
+  const fuSort = (a, b) => {
+    if (a.next_followup_date !== b.next_followup_date) return a.next_followup_date < b.next_followup_date ? -1 : 1;
+    const ta = a.next_followup_time;
+    const tb = b.next_followup_time;
+    if (ta !== tb) return !ta ? 1 : !tb ? -1 : ta < tb ? -1 : 1;
+    if (a.next_followup_type !== b.next_followup_type) return a.next_followup_type === 'visit' ? -1 : 1;
+    return a.business_name.localeCompare(b.business_name);
+  };
+
+  // Reuse the spelling already in use so areas group together.
+  function snapPlace(c) {
+    if (c.city) {
+      const u = db.users.find((x) => x.city && same(x.city, c.city));
+      const l = db.leads.find((x) => x.city && same(x.city, c.city));
+      c.city = (u && u.city) || (l && l.city) || c.city;
+    }
+    if (c.area) {
+      const l = db.leads.find((x) => x.area && same(x.area, c.area) && (!c.city || same(x.city, c.city)));
+      if (l) c.area = l.area;
+    }
+    if (c.sub_area && c.area) {
+      const l = db.leads.find((x) => x.sub_area && same(x.sub_area, c.sub_area) && same(x.area, c.area));
+      if (l) c.sub_area = l.sub_area;
+    }
+    return c;
+  }
+  function cityFor(u, ownerId, requested) {
+    if (u.role !== 'admin' && u.city) return u.city;
+    if (requested) return requested;
+    const o = db.users.find((x) => x.id === ownerId);
+    return (o && o.city) || null;
+  }
 
   // ---------- input parsing ----------
   function parseLead(b, partial) {
@@ -194,13 +234,20 @@
     const set = (k, fn) => { if (!partial || has(k)) o[k] = fn(b[k]); };
     set('business_name', (v) => str(v, 150));
     set('business_type', (v) => str(v, 80));
+    set('outlets', (v) => {
+      if (v === null || v === undefined || v === '') return null;
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1 || n > 9999) throw new E(400, 'Number of outlets must be a whole number.');
+      return n;
+    });
     set('status', (v) => {
       const s = v ? String(v) : 'new';
       if (!STATUSES.includes(s)) throw new E(400, 'Unknown status.');
       return s;
     });
-    set('city', (v) => str(v, 80));
-    set('area', (v) => str(v, 120));
+    set('city', (v) => clean(str(v, 80)));
+    set('area', (v) => clean(str(v, 120)));
+    set('sub_area', (v) => clean(str(v, 150)));
     set('address', (v) => str(v, 300));
     set('latitude', (v) => (v === '' || v == null ? null : Number(v)));
     set('longitude', (v) => (v === '' || v == null ? null : Number(v)));
@@ -208,15 +255,21 @@
       set(`${r}_name`, (v) => str(v, 100));
       set(`${r}_mobile`, (v) => phone(v, `${r[0].toUpperCase()}${r.slice(1)} mobile`));
     }
+    set('business_mobile', (v) => phone(v, 'Business number'));
     if ((!partial || has('business_name')) && !o.business_name) throw new E(400, 'Business name is required.');
     return o;
   }
   function parseFu(b, t) {
     const date = b.next_followup_date || null;
-    if (!date) return { next_followup_date: null, next_followup_type: null, next_followup_note: null };
+    if (!date) return { next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null };
     if (!isDate(date)) throw new E(400, 'Next follow-up date is not a valid date.');
     if (date < t) throw new E(400, 'Next follow-up date is in the past.');
-    return { next_followup_date: date, next_followup_type: b.next_followup_type === 'call' ? 'call' : 'visit', next_followup_note: str(b.next_followup_note, 300) };
+    const time = b.next_followup_time || null;
+    if (time && !TIME_RE.test(time)) throw new E(400, 'Follow-up time is not a valid time.');
+    return {
+      next_followup_date: date, next_followup_time: time,
+      next_followup_type: b.next_followup_type === 'call' ? 'call' : 'visit', next_followup_note: str(b.next_followup_note, 300),
+    };
   }
   function parseAct(b, t) {
     const kind = b.kind || 'visit';
@@ -236,6 +289,7 @@
   function record(l, userId, a) {
     db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), ...a });
     l.next_followup_date = a.next_followup_date;
+    l.next_followup_time = a.next_followup_time;
     l.next_followup_type = a.next_followup_type;
     l.next_followup_note = a.next_followup_note;
     if (a.kind !== 'note' && (!l.last_contact_date || l.last_contact_date <= a.date)) l.last_contact_date = a.date;
@@ -243,7 +297,7 @@
     l.updated_at = nowIso();
   }
   const onePhone = (l) => {
-    if (!l.owner_mobile && !l.manager_mobile && !l.staff_mobile) throw new E(400, 'Add at least one mobile number.');
+    if (!PHONES.some((k) => l[k])) throw new E(400, 'Add at least one phone number.');
   };
   const activeUser = (id) => {
     const u = db.users.find((x) => x.id === Number(id));
@@ -257,6 +311,7 @@
     const block = (from) => ({ visits: count('visit', from), calls: count('call', from), new_leads: fresh(from) });
     return { today: block(t), week: block(weekStart(t)), month: block(t.slice(0, 8) + '01') };
   }
+  const won = (l) => l.status === 'converted' || l.status === 'setup_done';
 
   // ---------- routes ----------
   const routes = [];
@@ -280,10 +335,39 @@
 
   route('GET', /^\/meta$/, (q) => {
     const u = me();
-    const leads = scoped(q);
-    const uniq = (k) => [...new Set(leads.map((l) => l[k]).filter(Boolean))];
-    const o = { statuses: STATUSES, business_types: [...new Set([...TYPES, ...uniq('business_type')])], cities: uniq('city'), areas: uniq('area') };
-    if (u.role === 'admin') o.users = db.users.map((x) => ({ id: x.id, name: x.name, role: x.role, active: !!x.active }));
+    const isAdmin = u.role === 'admin';
+    const myCity = u.city || null;
+    const inCity = db.leads.filter((l) => isAdmin || !myCity || same(l.city, myCity));
+    const group = (keyFn, pick) => {
+      const m = new Map();
+      for (const l of inCity) {
+        const k = keyFn(l);
+        if (!k) continue;
+        const e = m.get(k.toLowerCase()) || { ...pick(l), n: 0 };
+        e.n++;
+        m.set(k.toLowerCase(), e);
+      }
+      return [...m.values()].sort((a, b) => b.n - a.n);
+    };
+    const areas = group((l) => l.area && `${l.city}|${l.area}`, (l) => ({ city: l.city, area: l.area }));
+    const subAreas = group((l) => l.sub_area && `${l.city}|${l.area}|${l.sub_area}`, (l) => ({ city: l.city, area: l.area, sub_area: l.sub_area }));
+    const mine = scoped(q);
+    const otherTypes = [...new Set(mine.map((l) => l.business_type).filter((t) => t && !TYPES.includes(t)))];
+    const cityCount = new Map();
+    for (const c of [...db.users.map((x) => x.city), ...db.leads.map((l) => l.city)].filter(Boolean)) {
+      const e = cityCount.get(c.toLowerCase()) || { v: c, n: 0 };
+      e.n++;
+      cityCount.set(c.toLowerCase(), e);
+    }
+    const cities = isAdmin
+      ? [...cityCount.values()].sort((a, b) => b.n - a.n).map((e) => e.v)
+      : [...new Set([myCity, ...mine.map((l) => l.city)].filter(Boolean))];
+    const last = db.leads.filter((l) => l.created_by === u.id && l.area).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id))[0];
+    const o = {
+      statuses: STATUSES, business_types: TYPES, other_types: otherTypes, cities, areas, sub_areas: subAreas,
+      me: { city: myCity, last_city: last ? last.city : null, last_area: last ? last.area : null },
+    };
+    if (isAdmin) o.users = db.users.map((x) => ({ id: x.id, name: x.name, role: x.role, city: x.city, active: !!x.active }));
     return o;
   });
 
@@ -294,14 +378,16 @@
     if (s) {
       const digits = s.replace(/\D/g, '');
       rows = rows.filter((l) =>
-        ['business_name', 'owner_name', 'manager_name', 'staff_name', 'city', 'area', 'business_type'].some((k) => (l[k] || '').toLowerCase().includes(s)) ||
-        (digits.length >= 4 && ['owner_mobile', 'manager_mobile', 'staff_mobile'].some((k) => (l[k] || '').includes(digits)))
+        ['business_name', 'owner_name', 'manager_name', 'staff_name', 'city', 'area', 'sub_area', 'business_type'].some((k) => (l[k] || '').toLowerCase().includes(s)) ||
+        (digits.length >= 4 && PHONES.some((k) => (l[k] || '').includes(digits)))
       );
     }
     const st = q.get('status');
     if (STATUSES.includes(st)) rows = rows.filter((l) => l.status === st);
-    else if (st === 'open') rows = rows.filter((l) => !['converted', 'not_interested'].includes(l.status));
-    if (q.get('city')) rows = rows.filter((l) => (l.city || '').toLowerCase() === q.get('city').toLowerCase());
+    else if (st === 'open') rows = rows.filter((l) => !['setup_done', 'not_interested'].includes(l.status));
+    if (q.get('city')) rows = rows.filter((l) => same(l.city, q.get('city')));
+    if (q.get('area')) rows = rows.filter((l) => same(l.area, q.get('area')));
+    if (q.get('type')) rows = rows.filter((l) => same(l.business_type, q.get('type')));
     const due = q.get('due');
     const fd = (l) => l.next_followup_date;
     if (due === 'overdue') rows = rows.filter((l) => fd(l) && fd(l) < t);
@@ -310,8 +396,9 @@
     if (due === 'week') rows = rows.filter((l) => fd(l) && fd(l) >= t && fd(l) <= addDays(t, 6));
     if (due === 'none') rows = rows.filter((l) => !fd(l));
     const sorts = {
-      recent: (a, b) => (a.updated_at < b.updated_at ? 1 : -1),
+      recent: (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : b.id - a.id),
       followup: (a, b) => (!fd(a) && !fd(b) ? a.business_name.localeCompare(b.business_name) : !fd(a) ? 1 : !fd(b) ? -1 : fuSort(a, b)),
+      outlets: (a, b) => (a.outlets == null) - (b.outlets == null) || (b.outlets || 0) - (a.outlets || 0) || a.business_name.localeCompare(b.business_name),
       name: (a, b) => a.business_name.localeCompare(b.business_name),
       created: (a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id),
     };
@@ -325,7 +412,7 @@
     const u = me();
     const keys = (q.get('phones') || '').split(',').map((p) => key10(normPhone(p))).filter(Boolean);
     const ex = Number(q.get('exclude')) || 0;
-    const hits = db.leads.filter((l) => l.id !== ex && ['owner_mobile', 'manager_mobile', 'staff_mobile'].some((k) => keys.includes(key10(l[k]))));
+    const hits = db.leads.filter((l) => l.id !== ex && PHONES.some((k) => keys.includes(key10(l[k]))));
     if (u.role === 'admin') return { mine: hits.map(out), others: 0 };
     const mine = hits.filter((l) => l.owner_id === u.id);
     return { mine: mine.map((l) => ({ id: l.id, business_name: l.business_name, area: l.area, city: l.city })), others: hits.length - mine.length };
@@ -337,6 +424,8 @@
     const data = parseLead(b, false);
     onePhone(data);
     const owner = u.role === 'admin' && b.owner_id ? activeUser(b.owner_id).id : u.id;
+    data.city = cityFor(u, owner, data.city);
+    snapPlace(data);
     const visit = b.visit ? parseAct(b.visit, t) : null;
     const l = blankLead({ ...data, owner_id: owner, created_by: u.id, created_date: t });
     db.leads.push(l);
@@ -355,6 +444,9 @@
       if (u.role !== 'admin') throw new E(403, 'Only the admin can reassign leads.');
       c.owner_id = activeUser(b.owner_id).id;
     }
+    if (u.role !== 'admin' && u.city) delete c.city;
+    if (c.area && c.city === undefined) c.city = l.city;
+    snapPlace(c);
     onePhone({ ...l, ...c });
     Object.assign(l, c, { updated_at: nowIso() });
     return { lead: out(l) };
@@ -377,9 +469,9 @@
     const l = getLead(id);
     const fu = parseFu(b, today());
     const reason = str(b.reason, 300);
-    const from = l.next_followup_date ? `from ${pretty(l.next_followup_date)} ` : '';
+    const from = l.next_followup_date ? `from ${when(l.next_followup_date, l.next_followup_time)} ` : '';
     const comment = fu.next_followup_date
-      ? `Follow-up moved ${from}to ${pretty(fu.next_followup_date)}${reason ? ': ' + reason : ''}`
+      ? `Follow-up moved ${from}to ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
       : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
     record(l, u.id, { kind: 'note', date: today(), met_with: null, met_name: null, comment, status_after: null, ...fu, latitude: null, longitude: null });
     return { lead: out(l), interactions: history(l) };
@@ -396,15 +488,17 @@
       const f = l.next_followup_date;
       if (f && f >= addDays(t, 2) && f <= addDays(t, 7)) counts[f] = (counts[f] || 0) + 1;
     }
+    const pipeline = Object.fromEntries(STATUSES.map((s) => [s, leads.filter((l) => l.status === s).length]));
     const o = {
       today: t,
       tomorrow: tom,
+      pipeline,
       overdue: list((d) => d < t),
       due_today: list((d) => d === t),
       due_tomorrow: list((d) => d === tom),
       next_days: Object.keys(counts).sort().map((date) => ({ date, n: counts[date] })),
       activity: activity(ownerOf(q), t),
-      totals: { leads: leads.length, converted: leads.filter((l) => l.status === 'converted').length, interested: leads.filter((l) => l.status === 'interested').length },
+      totals: { leads: leads.length, converted: leads.filter(won).length, interested: leads.filter((l) => l.status === 'interested').length },
     };
     if (u.role === 'admin') {
       const wk = weekStart(t);
@@ -423,7 +517,7 @@
             due_today: own.filter((l) => l.next_followup_date === t).length,
             overdue: own.filter((l) => l.next_followup_date && l.next_followup_date < t).length,
             leads: own.length,
-            converted: own.filter((l) => l.status === 'converted').length,
+            converted: own.filter(won).length,
           };
         });
     }
@@ -458,8 +552,11 @@
     if (!name) throw new E(400, 'Name is required.');
     if (!username || !/^[a-zA-Z0-9._-]{3,40}$/.test(username)) throw new E(400, 'Username: 3–40 letters, numbers, dots, dashes or underscores.');
     if (db.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) throw new E(400, 'That username is taken.');
+    const role = b.role === 'admin' ? 'admin' : 'sales';
+    const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
+    if (role === 'sales' && !city) throw new E(400, 'Choose the city this salesperson works in.');
     if (!b.password || b.password.length < 8) throw new E(400, 'Password must be at least 8 characters.');
-    const id = addUser(name, username, b.password, b.role === 'admin' ? 'admin' : 'sales', phone(b.mobile, 'Mobile'));
+    const id = addUser(name, username, b.password, role, phone(b.mobile, 'Mobile'), city);
     return { user: pub(db.users.find((u) => u.id === id)) };
   });
   route('PATCH', /^\/users\/(\d+)$/, (q, b, id) => {
@@ -467,6 +564,11 @@
     const u = db.users.find((x) => x.id === Number(id));
     if (!u) throw new E(404, 'User not found.');
     if (u.id === a.id && (b.active === false || b.role === 'sales')) throw new E(400, "You can't deactivate or demote your own account.");
+    if (b.city !== undefined) {
+      const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
+      if (!city && (b.role || u.role) === 'sales') throw new E(400, 'A salesperson needs a city.');
+      u.city = city || null;
+    }
     if (b.name !== undefined) u.name = str(b.name, 100) || u.name;
     if (b.mobile !== undefined) u.mobile = phone(b.mobile, 'Mobile');
     if (b.role !== undefined) u.role = b.role === 'admin' ? 'admin' : 'sales';
@@ -537,8 +639,8 @@
     box.innerHTML =
       '<p><strong>Preview with sample data.</strong> Pick who to log in as. Changes stay in this tab only and reset when you reload.</p>' +
       '<div class="demo-btns"><button type="button" class="btn secondary" data-as="admin">Admin (you)</button>' +
-      '<button type="button" class="btn secondary" data-as="ravi">Ravi, salesperson</button></div>' +
-      '<p class="small muted">Admin password: admin-demo-1. Ravi: ravi-demo-1. To switch, log out from My account (admin) or Me (salesperson).</p>';
+      '<button type="button" class="btn secondary" data-as="ravi">Ravi, salesperson (Mumbai)</button></div>' +
+      '<p class="small muted">Admin password: admin-demo-1. Ravi: ravi-demo-1. Priya (Pune): priya-demo-1. To switch, log out from My account (admin) or Me (salesperson).</p>';
     box.querySelectorAll('[data-as]').forEach((b) =>
       b.addEventListener('click', () => {
         const who = b.dataset.as;

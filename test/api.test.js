@@ -70,10 +70,14 @@ let priyaLead;
 
 test('admin logs in and creates two salespeople', async () => {
   await admin.login('boss', 'boss-password-1');
-  const a = await admin.post('/users', { name: 'Ravi', username: 'ravi', password: 'ravi-pass-123', mobile: '98765 43210' });
+  const noCity = await admin.post('/users', { name: 'X', username: 'nocity', password: 'xxxx-xxxx-1' });
+  assert.equal(noCity.status, 400, 'a salesperson must have a city');
+  const a = await admin.post('/users', { name: 'Ravi', username: 'ravi', password: 'ravi-pass-123', mobile: '98765 43210', city: 'Mumbai' });
   assert.equal(a.status, 201);
+  assert.equal(a.data.user.city, 'Mumbai');
   raviId = a.data.user.id;
-  const b = await admin.post('/users', { name: 'Priya', username: 'priya', password: 'priya-pass-123' });
+  const b = await admin.post('/users', { name: 'Priya', username: 'priya', password: 'priya-pass-123', city: ' pune ' });
+  assert.equal(b.data.user.city, 'pune');
   assert.equal(b.status, 201);
   priyaId = b.data.user.id;
   await ravi.login('ravi', 'ravi-pass-123');
@@ -89,9 +93,11 @@ test('wrong password is rejected', async () => {
 test('salesperson creates a lead with a first visit and a follow-up', async () => {
   const r = await ravi.post('/leads', {
     business_name: 'Sharma Electricals',
-    business_type: 'Electronics',
-    city: 'Pune',
-    area: 'Kothrud',
+    business_type: 'Restaurant',
+    outlets: 4,
+    city: 'Pune', // ignored: Ravi works in Mumbai
+    area: 'Powai',
+    sub_area: 'Hiranandani  Gardens',
     owner_name: 'Rakesh Sharma',
     owner_mobile: '+91 98220 11111',
     manager_mobile: '098220 22222',
@@ -102,11 +108,16 @@ test('salesperson creates a lead with a first visit and a follow-up', async () =
       comment: 'Wants a demo, call after the 12th',
       status: 'interested',
       next_followup_date: tomorrow,
+      next_followup_time: '18:30',
       next_followup_type: 'call',
     },
   });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   raviLead = r.data.lead;
+  assert.equal(raviLead.city, 'Mumbai', "city comes from the salesperson's profile");
+  assert.equal(raviLead.sub_area, 'Hiranandani Gardens');
+  assert.equal(raviLead.outlets, 4);
+  assert.equal(raviLead.next_followup_time, '18:30');
   assert.equal(raviLead.owner_mobile, '+919822011111');
   assert.equal(raviLead.manager_mobile, '9822022222');
   assert.equal(raviLead.status, 'interested');
@@ -115,18 +126,43 @@ test('salesperson creates a lead with a first visit and a follow-up', async () =
 
   const p = await priya.post('/leads', {
     business_name: 'Gupta Traders',
-    city: 'Pune',
     area: 'Baner',
-    owner_mobile: '9000000001',
+    business_mobile: '022 2345 6789',
     visit: { comment: 'Not now', next_followup_date: today, next_followup_type: 'visit' },
   });
   assert.equal(p.status, 201);
   priyaLead = p.data.lead;
+  assert.equal(priyaLead.city, 'pune');
+  assert.equal(priyaLead.business_mobile, '2223456789');
+});
+
+test('area spelling is reused and the last area is offered for the next lead', async () => {
+  const r = await ravi.post('/leads', { business_name: 'Cafe Uno', area: ' powai ', sub_area: 'hiranandani gardens', owner_mobile: '9000000101' });
+  assert.equal(r.status, 201);
+  assert.equal(r.data.lead.area, 'Powai');
+  assert.equal(r.data.lead.sub_area, 'Hiranandani Gardens');
+  const meta = await ravi.get('/meta');
+  assert.equal(meta.data.me.city, 'Mumbai');
+  assert.equal(meta.data.me.last_area, 'Powai');
+  assert.ok(meta.data.areas.every((a) => a.city === 'Mumbai'), 'area names are limited to their city');
+  assert.ok(meta.data.business_types.includes('Spa'));
+  await admin.del(`/leads/${r.data.lead.id}`);
+});
+
+test('outlets and follow-up time are validated', async () => {
+  const bad = await ravi.post('/leads', { business_name: 'X', owner_mobile: '9000000102', outlets: 2.5 });
+  assert.equal(bad.status, 400);
+  const badTime = await ravi.post('/leads', {
+    business_name: 'X', owner_mobile: '9000000102',
+    visit: { comment: 'x', next_followup_date: tomorrow, next_followup_time: '25:00' },
+  });
+  assert.equal(badTime.status, 400);
 });
 
 test('a lead needs a business name and at least one phone number', async () => {
   assert.equal((await ravi.post('/leads', { business_name: '', owner_mobile: '9000000000' })).status, 400);
   assert.equal((await ravi.post('/leads', { business_name: 'No Phone Co' })).status, 400);
+  assert.equal((await ravi.post('/leads', { business_name: 'Business line only', business_mobile: '9000000103' })).status, 201);
   assert.equal((await ravi.post('/leads', { business_name: 'Bad', owner_mobile: '12' })).status, 400);
 });
 
@@ -141,9 +177,14 @@ test("salespeople cannot see each other's leads", async () => {
   // Lists
   const list = await priya.get('/leads');
   assert.deepEqual(list.data.leads.map((l) => l.id), [priyaLead.id]);
+  // Priya (Pune) gets no Mumbai area names
+  const pMeta = await priya.get('/meta');
+  assert.ok(!pMeta.data.areas.some((a) => a.area === 'Powai'));
   // ?owner= is ignored for salespeople
   const sneaky = await priya.get(`/leads?owner=${raviId}`);
   assert.deepEqual(sneaky.data.leads.map((l) => l.id), [priyaLead.id]);
+  const pipe = await priya.get('/dashboard');
+  assert.equal(Object.values(pipe.data.pipeline).reduce((a, b) => a + b, 0), 1);
   // Dashboard and plan
   const dash = await priya.get(`/dashboard?owner=${raviId}`);
   assert.equal(dash.data.due_tomorrow.length, 0);
@@ -177,8 +218,10 @@ test('salespeople cannot use admin functions', async () => {
 
 test('admin sees everyone and can filter by salesperson', async () => {
   const all = await admin.get('/leads');
-  assert.equal(all.data.total, 2);
-  const onlyRavi = await admin.get(`/leads?owner=${raviId}`);
+  assert.equal(all.data.total, 3);
+  const byOutlets = await admin.get('/leads?sort=outlets');
+  assert.equal(byOutlets.data.leads[0].id, raviLead.id);
+  const onlyRavi = await admin.get(`/leads?owner=${raviId}&area=powai`);
   assert.deepEqual(onlyRavi.data.leads.map((l) => l.id), [raviLead.id]);
   assert.equal((await admin.get(`/leads/${priyaLead.id}`)).status, 200);
   const dash = await admin.get('/dashboard');
@@ -186,7 +229,8 @@ test('admin sees everyone and can filter by salesperson', async () => {
   assert.equal(dash.data.due_today.length, 1);
   const raviRow = dash.data.team.find((t) => t.id === raviId);
   assert.equal(raviRow.visits_today, 1);
-  assert.equal(raviRow.new_today, 1);
+  assert.equal(raviRow.new_today, 2);
+  assert.equal(dash.data.pipeline.interested, 1);
 });
 
 test("dashboard shows today's and tomorrow's follow-ups", async () => {
@@ -196,7 +240,7 @@ test("dashboard shows today's and tomorrow's follow-ups", async () => {
   assert.deepEqual(d.data.due_tomorrow.map((l) => l.id), [raviLead.id]);
   assert.equal(d.data.due_today.length, 0);
   assert.equal(d.data.activity.today.visits, 1);
-  assert.equal(d.data.activity.today.new_leads, 1);
+  assert.equal(d.data.activity.today.new_leads, 2);
   const p = await priya.get('/dashboard');
   assert.deepEqual(p.data.due_today.map((l) => l.id), [priyaLead.id]);
 });
@@ -209,12 +253,15 @@ test('logging a call updates the next follow-up and keeps history', async () => 
     next_followup_date: next,
     next_followup_type: 'visit',
     next_followup_note: 'Carry price list',
+    status: 'quotation_sent',
   });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   assert.equal(r.data.lead.next_followup_date, next);
   assert.equal(r.data.lead.next_followup_type, 'visit');
   assert.equal(r.data.interactions.length, 2);
   assert.equal(r.data.lead.last_comment, 'Asked for price list');
+  assert.equal(r.data.lead.status, 'quotation_sent');
+  assert.equal(r.data.lead.next_followup_time, null, 'time is cleared when not given');
   const d = await ravi.get('/dashboard');
   assert.equal(d.data.due_tomorrow.length, 0);
   assert.equal(d.data.activity.today.calls, 1);
@@ -231,10 +278,19 @@ test('follow-up dates cannot be in the past; visits cannot be in the future', as
 });
 
 test('rescheduling is recorded as a note', async () => {
-  const r = await ravi.post(`/leads/${raviLead.id}/followup`, { next_followup_date: tomorrow, reason: 'Shop closed' });
+  const r = await ravi.post(`/leads/${raviLead.id}/followup`, { next_followup_date: today, next_followup_time: '17:00', reason: 'Owner back in the evening' });
   assert.equal(r.status, 200);
-  assert.equal(r.data.lead.next_followup_date, tomorrow);
-  assert.match(r.data.interactions[0].comment, /^Follow-up moved from .+ to .+: Shop closed$/);
+  assert.equal(r.data.lead.next_followup_date, today);
+  assert.match(r.data.interactions[0].comment, /^Follow-up moved from .+ to .+ 5 pm: Owner back in the evening$/);
+  const d0 = await ravi.get('/dashboard');
+  assert.deepEqual(d0.data.due_today.map((l) => l.id), [raviLead.id]);
+  // Setup stage after converting
+  const s = await ravi.patch(`/leads/${raviLead.id}`, { status: 'setup_done', city: 'Delhi' });
+  assert.equal(s.data.lead.status, 'setup_done');
+  assert.equal(s.data.lead.city, 'Mumbai', 'a salesperson cannot move a lead to another city');
+  const open = await ravi.get('/leads?status=open');
+  assert.ok(!open.data.leads.some((l) => l.id === raviLead.id));
+  await ravi.post(`/leads/${raviLead.id}/followup`, { next_followup_date: tomorrow });
   // Notes don't count as visits or calls
   const d = await ravi.get('/dashboard');
   assert.equal(d.data.activity.today.visits, 1);
@@ -271,6 +327,7 @@ test('admin cannot lock themselves out', async () => {
 
 test('CSV export works for admin and neutralises formulas', async () => {
   await ravi.post('/leads', { business_name: '=HYPERLINK("x")', owner_mobile: '9111111111' });
+  assert.match((await admin.get('/export/leads.csv')).data, /Business number/);
   const r = await admin.get('/export/leads.csv');
   assert.equal(r.status, 200);
   assert.match(r.data, /Sharma Electricals/);
@@ -300,4 +357,33 @@ test('phone normalisation', () => {
   assert.equal(U.phoneKey('+919876543210'), '9876543210');
   assert.equal(U.weekStart('2026-12-10'), '2026-12-07');
   assert.equal(U.weekStart('2026-12-13'), '2026-12-07');
+  assert.equal(U.prettyTime('18:30'), '6:30 pm');
+  assert.equal(U.prettyTime('09:00'), '9 am');
+  assert.equal(U.prettyTime('00:15'), '12:15 am');
+});
+
+test('upgrading a version-1 database keeps leads and visit history', () => {
+  const os = require('os');
+  const path = require('path');
+  const fs = require('fs');
+  const Database = require('better-sqlite3');
+  const { MIGRATIONS } = require('../src/db');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rite-')), 'old.db');
+  const old = new Database(file);
+  old.exec(MIGRATIONS[0]);
+  old.pragma('user_version = 1');
+  old.prepare("INSERT INTO users VALUES (1, 'A', 'a', NULL, 'x', 'sales', 1, 'now')").run();
+  old.prepare(`INSERT INTO leads (id, owner_id, business_name, status, city, area, owner_mobile, next_followup_date,
+    created_date, created_at, updated_at) VALUES (7, 1, 'Old Shop', 'converted', 'Pune', 'Baner', '9000000000', '2026-12-20', '2026-12-01', 'now', 'now')`).run();
+  old.prepare("INSERT INTO interactions (lead_id, user_id, kind, date, comment, created_at) VALUES (7, 1, 'visit', '2026-12-01', 'hello', 'now')").run();
+  old.close();
+  const db2 = openDb(file);
+  assert.equal(db2.pragma('user_version', { simple: true }), MIGRATIONS.length);
+  const lead = db2.prepare('SELECT * FROM leads WHERE id = 7').get();
+  assert.equal(lead.business_name, 'Old Shop');
+  assert.equal(lead.status, 'converted');
+  assert.equal(lead.outlets, null);
+  assert.equal(db2.prepare('SELECT COUNT(*) AS n FROM interactions WHERE lead_id = 7').get().n, 1);
+  db2.prepare("UPDATE leads SET status = 'setup_done' WHERE id = 7").run();
+  db2.close();
 });

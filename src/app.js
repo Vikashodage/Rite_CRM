@@ -16,30 +16,23 @@ const {
 const U = require('./util');
 const { HttpError, str } = U;
 
-const STATUSES = ['new', 'interested', 'converted', 'not_interested'];
-const CLOSED = ['converted', 'not_interested'];
+// Pipeline, in order. "Converted" means the deal is closed and setup is still to do.
+const STATUSES = ['new', 'interested', 'quotation_sent', 'converted', 'setup_done', 'not_interested'];
 const MET_WITH = ['owner', 'manager', 'staff', 'other'];
 const FOLLOWUP_TYPES = ['visit', 'call'];
-const DEFAULT_BUSINESS_TYPES = [
-  'Retail shop',
-  'Wholesaler',
-  'Distributor',
-  'Kirana / grocery',
-  'Medical / pharmacy',
-  'Restaurant / hotel',
-  'Hardware',
-  'Electronics',
-  'Clothing / textiles',
-  'Salon / beauty',
-  'Office / company',
-  'Other',
-];
+// Anything else is typed in by the salesperson under "Other".
+const BUSINESS_TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const PHONE_FIELDS = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
 
-const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.status, l.city, l.area,
-  l.address, l.latitude, l.longitude, l.owner_name, l.owner_mobile, l.manager_name,
-  l.manager_mobile, l.staff_name, l.staff_mobile, l.next_followup_date, l.next_followup_type,
-  l.next_followup_note, l.last_contact_date, l.created_date, l.created_at, l.updated_at,
-  u.name AS salesperson`;
+const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.outlets, l.status, l.city,
+  l.area, l.sub_area, l.address, l.latitude, l.longitude, l.owner_name, l.owner_mobile,
+  l.manager_name, l.manager_mobile, l.staff_name, l.staff_mobile, l.business_mobile,
+  l.next_followup_date, l.next_followup_time, l.next_followup_type, l.next_followup_note,
+  l.last_contact_date, l.created_date, l.created_at, l.updated_at, u.name AS salesperson`;
+
+const FOLLOWUP_ORDER = `l.next_followup_date, l.next_followup_time IS NULL, l.next_followup_time,
+  l.next_followup_type DESC, l.business_name COLLATE NOCASE`;
 
 const LAST_COMMENT = `(SELECT i.comment FROM interactions i
   WHERE i.lead_id = l.id AND i.comment IS NOT NULL AND i.kind != 'note'
@@ -104,9 +97,11 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       WHERE i.lead_id = ? ORDER BY i.date DESC, i.id DESC`),
     insertInteraction: db.prepare(`
       INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after,
-        next_followup_date, next_followup_type, next_followup_note, latitude, longitude, created_at)
+        next_followup_date, next_followup_time, next_followup_type, next_followup_note, latitude,
+        longitude, created_at)
       VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after,
-        @next_followup_date, @next_followup_type, @next_followup_note, @latitude, @longitude, @created_at)`),
+        @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @latitude,
+        @longitude, @created_at)`),
   };
 
   // ---------- access scope ----------
@@ -146,6 +141,38 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     return p;
   }
 
+  const clean = (s) => (s ? s.replace(/\s+/g, ' ') : s);
+
+  // Reuse the spelling already in use ("powai " -> "Powai") so area reports group correctly.
+  function snapPlace(changes) {
+    if (changes.city) {
+      const c = db.prepare('SELECT city FROM leads WHERE city = ? COLLATE NOCASE LIMIT 1').get(changes.city);
+      const u = db.prepare('SELECT city FROM users WHERE city = ? COLLATE NOCASE LIMIT 1').get(changes.city);
+      changes.city = (u && u.city) || (c && c.city) || changes.city;
+    }
+    if (changes.area) {
+      const a = db
+        .prepare('SELECT area FROM leads WHERE area = ? COLLATE NOCASE AND (city = ? COLLATE NOCASE OR ? IS NULL) LIMIT 1')
+        .get(changes.area, changes.city || null, changes.city || null);
+      if (a) changes.area = a.area;
+    }
+    if (changes.sub_area && changes.area) {
+      const sa = db
+        .prepare('SELECT sub_area FROM leads WHERE sub_area = ? COLLATE NOCASE AND area = ? COLLATE NOCASE LIMIT 1')
+        .get(changes.sub_area, changes.area);
+      if (sa) changes.sub_area = sa.sub_area;
+    }
+    return changes;
+  }
+
+  // A salesperson works in the city the admin gave them; their leads always use it.
+  function cityFor(req, ownerId, requested) {
+    if (req.user.role !== 'admin' && req.user.city) return req.user.city;
+    if (requested) return requested;
+    const owner = q.userById.get(ownerId);
+    return (owner && owner.city) || null;
+  }
+
   function parseLead(body, { partial }) {
     const out = {};
     const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
@@ -154,13 +181,20 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     };
     set('business_name', (v) => str(v, 150));
     set('business_type', (v) => str(v, 80));
+    set('outlets', (v) => {
+      if (v === null || v === undefined || v === '') return null;
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1 || n > 9999) throw new HttpError(400, 'Number of outlets must be a whole number.');
+      return n;
+    });
     set('status', (v) => {
       const s = v == null || v === '' ? 'new' : String(v);
       if (!STATUSES.includes(s)) throw new HttpError(400, 'Unknown status.');
       return s;
     });
-    set('city', (v) => str(v, 80));
-    set('area', (v) => str(v, 120));
+    set('city', (v) => clean(str(v, 80)));
+    set('area', (v) => clean(str(v, 120)));
+    set('sub_area', (v) => clean(str(v, 150)));
     set('address', (v) => str(v, 300));
     set('latitude', (v) => num(v, -90, 90));
     set('longitude', (v) => num(v, -180, 180));
@@ -170,6 +204,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     set('manager_mobile', (v) => phone(v, 'Manager mobile'));
     set('staff_name', (v) => str(v, 100));
     set('staff_mobile', (v) => phone(v, 'Staff mobile'));
+    set('business_mobile', (v) => phone(v, 'Business number'));
     if (!partial || has('business_name')) {
       if (!out.business_name) throw new HttpError(400, 'Business name is required.');
     }
@@ -178,13 +213,18 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
 
   function parseFollowup(body, today) {
     const date = body.next_followup_date || null;
-    if (!date) return { next_followup_date: null, next_followup_type: null, next_followup_note: null };
+    if (!date) {
+      return { next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null };
+    }
     if (!U.isDate(date)) throw new HttpError(400, 'Next follow-up date is not a valid date.');
     if (date < today) throw new HttpError(400, 'Next follow-up date is in the past.');
     const type = body.next_followup_type || 'visit';
     if (!FOLLOWUP_TYPES.includes(type)) throw new HttpError(400, 'Follow-up must be a visit or a call.');
+    const time = body.next_followup_time || null;
+    if (time && !TIME_RE.test(time)) throw new HttpError(400, 'Follow-up time is not a valid time.');
     return {
       next_followup_date: date,
+      next_followup_time: time,
       next_followup_type: type,
       next_followup_note: str(body.next_followup_note, 300),
     };
@@ -226,10 +266,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
         ? lead.last_contact_date
         : it.date;
     db.prepare(
-      `UPDATE leads SET next_followup_date = ?, next_followup_type = ?, next_followup_note = ?,
-        last_contact_date = ?, status = COALESCE(?, status), updated_at = ? WHERE id = ?`
+      `UPDATE leads SET next_followup_date = ?, next_followup_time = ?, next_followup_type = ?,
+        next_followup_note = ?, last_contact_date = ?, status = COALESCE(?, status), updated_at = ?
+       WHERE id = ?`
     ).run(
       it.next_followup_date,
+      it.next_followup_time,
       it.next_followup_type,
       it.next_followup_note,
       lastContact,
@@ -240,9 +282,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
   }
 
   function requireOnePhone(lead) {
-    if (!lead.owner_mobile && !lead.manager_mobile && !lead.staff_mobile) {
-      throw new HttpError(400, 'Add at least one mobile number.');
-    }
+    if (!PHONE_FIELDS.some((f) => lead[f])) throw new HttpError(400, 'Add at least one phone number.');
   }
 
   function activeUserOr400(id) {
@@ -257,6 +297,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     username: u.username,
     mobile: u.mobile,
     role: u.role,
+    city: u.city || null,
     active: !!u.active,
     created_at: u.created_at,
   });
@@ -309,36 +350,54 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
   // Meta: dropdown values
   // =========================================================
   api.get('/meta', requireUser, (req, res) => {
-    const scope = leadScope(req);
-    const types = db
-      .prepare(
-        `SELECT DISTINCT business_type AS v FROM leads l WHERE business_type IS NOT NULL AND ${scope.sql}`
-      )
-      .all(...scope.params)
-      .map((r) => r.v);
-    const cities = db
-      .prepare(
-        `SELECT city AS v, COUNT(*) AS n FROM leads l WHERE city IS NOT NULL AND ${scope.sql}
-         GROUP BY city COLLATE NOCASE ORDER BY n DESC LIMIT 200`
-      )
-      .all(...scope.params)
-      .map((r) => r.v);
+    const isAdmin = req.user.role === 'admin';
+    const myCity = req.user.city || null;
+    // Place names (not leads) are shared across the city so everyone spells areas the same way.
+    const cityCond = !isAdmin && myCity ? 'AND city = ? COLLATE NOCASE' : '';
+    const cityParams = !isAdmin && myCity ? [myCity] : [];
     const areas = db
       .prepare(
-        `SELECT area AS v, COUNT(*) AS n FROM leads l WHERE area IS NOT NULL AND ${scope.sql}
-         GROUP BY area COLLATE NOCASE ORDER BY n DESC LIMIT 300`
+        `SELECT city, area, COUNT(*) AS n FROM leads WHERE area IS NOT NULL ${cityCond}
+         GROUP BY city COLLATE NOCASE, area COLLATE NOCASE ORDER BY n DESC LIMIT 500`
       )
+      .all(...cityParams);
+    const subAreas = db
+      .prepare(
+        `SELECT city, area, sub_area, COUNT(*) AS n FROM leads WHERE sub_area IS NOT NULL ${cityCond}
+         GROUP BY city COLLATE NOCASE, area COLLATE NOCASE, sub_area COLLATE NOCASE ORDER BY n DESC LIMIT 1000`
+      )
+      .all(...cityParams);
+    const scope = leadScope(req);
+    const customTypes = db
+      .prepare(`SELECT DISTINCT business_type AS v FROM leads l WHERE business_type IS NOT NULL AND ${scope.sql}`)
       .all(...scope.params)
-      .map((r) => r.v);
+      .map((r) => r.v)
+      .filter((t) => !BUSINESS_TYPES.includes(t));
+    const cities = isAdmin
+      ? db
+          .prepare(
+            `SELECT city AS v FROM (SELECT city FROM users WHERE city IS NOT NULL
+             UNION ALL SELECT city FROM leads WHERE city IS NOT NULL)
+             GROUP BY city COLLATE NOCASE ORDER BY COUNT(*) DESC`
+          )
+          .all()
+          .map((r) => r.v)
+      : [...new Set([myCity, ...db.prepare(`SELECT DISTINCT city AS v FROM leads l WHERE city IS NOT NULL AND ${scope.sql}`).all(...scope.params).map((r) => r.v)].filter(Boolean))];
+    const last = db
+      .prepare('SELECT city, area FROM leads WHERE created_by = ? AND area IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1')
+      .get(req.user.id);
     const out = {
       statuses: STATUSES,
-      business_types: [...new Set([...DEFAULT_BUSINESS_TYPES, ...types])],
+      business_types: BUSINESS_TYPES,
+      other_types: customTypes,
       cities,
       areas,
+      sub_areas: subAreas,
+      me: { city: myCity, last_city: last ? last.city : null, last_area: last ? last.area : null },
     };
-    if (req.user.role === 'admin') {
+    if (isAdmin) {
       out.users = db
-        .prepare('SELECT id, name, role, active FROM users ORDER BY active DESC, name COLLATE NOCASE')
+        .prepare('SELECT id, name, role, city, active FROM users ORDER BY active DESC, name COLLATE NOCASE')
         .all()
         .map((u) => ({ ...u, active: !!u.active }));
     }
@@ -357,12 +416,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     const search = String(req.query.q || '').trim();
     if (search) {
       const like = `%${search.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
-      const fields = ['business_name', 'owner_name', 'manager_name', 'staff_name', 'city', 'area', 'business_type'];
+      const fields = ['business_name', 'owner_name', 'manager_name', 'staff_name', 'city', 'area', 'sub_area', 'business_type'];
       const conds = fields.map((f) => `l.${f} LIKE ? ESCAPE '\\'`);
       params.push(...fields.map(() => like));
       const digits = search.replace(/\D/g, '');
       if (digits.length >= 4) {
-        for (const f of ['owner_mobile', 'manager_mobile', 'staff_mobile']) {
+        for (const f of PHONE_FIELDS) {
           conds.push(`l.${f} LIKE ?`);
           params.push(`%${digits}%`);
         }
@@ -373,11 +432,15 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       where.push('l.status = ?');
       params.push(req.query.status);
     } else if (req.query.status === 'open') {
-      where.push(`l.status NOT IN ('converted', 'not_interested')`);
+      where.push(`l.status NOT IN ('setup_done', 'not_interested')`);
     }
     if (req.query.city) {
       where.push('l.city = ? COLLATE NOCASE');
       params.push(String(req.query.city));
+    }
+    if (req.query.area) {
+      where.push('l.area = ? COLLATE NOCASE');
+      params.push(String(req.query.area));
     }
     if (req.query.type) {
       where.push('l.business_type = ? COLLATE NOCASE');
@@ -402,7 +465,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
 
     const sorts = {
       recent: 'l.updated_at DESC',
-      followup: 'l.next_followup_date IS NULL, l.next_followup_date ASC, l.business_name COLLATE NOCASE',
+      followup: `l.next_followup_date IS NULL, ${FOLLOWUP_ORDER}`,
+      outlets: 'l.outlets IS NULL, l.outlets DESC, l.business_name COLLATE NOCASE',
       name: 'l.business_name COLLATE NOCASE ASC',
       created: 'l.created_at DESC',
     };
@@ -434,11 +498,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
         `SELECT l.id, l.business_name, l.area, l.city, l.owner_id, u.name AS salesperson
          FROM leads l JOIN users u ON u.id = l.owner_id
          WHERE l.id != ? AND (
-           substr(replace(l.owner_mobile, '+', ''), -10) IN (${marks}) OR
-           substr(replace(l.manager_mobile, '+', ''), -10) IN (${marks}) OR
-           substr(replace(l.staff_mobile, '+', ''), -10) IN (${marks}))`
+           ${PHONE_FIELDS.map((f) => `substr(replace(l.${f}, '+', ''), -10) IN (${marks})`).join(' OR ')})`
       )
-      .all(exclude, ...keys, ...keys, ...keys);
+      .all(exclude, ...PHONE_FIELDS.flatMap(() => keys));
     if (req.user.role === 'admin') return res.json({ mine: rows, others: 0 });
     const mine = rows.filter((r) => r.owner_id === req.user.id);
     res.json({
@@ -454,18 +516,22 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     requireOnePhone(lead);
     let ownerId = req.user.id;
     if (req.user.role === 'admin' && body.owner_id) ownerId = activeUserOr400(body.owner_id).id;
+    lead.city = cityFor(req, ownerId, lead.city);
+    snapPlace(lead);
     const visit = body.visit ? parseInteraction(body.visit, today) : null;
 
     const id = db.transaction(() => {
       const now = U.nowIso();
       const info = db
         .prepare(
-          `INSERT INTO leads (owner_id, business_name, business_type, status, city, area, address,
-            latitude, longitude, owner_name, owner_mobile, manager_name, manager_mobile, staff_name,
-            staff_mobile, created_by, created_date, created_at, updated_at)
-           VALUES (@owner_id, @business_name, @business_type, @status, @city, @area, @address,
-            @latitude, @longitude, @owner_name, @owner_mobile, @manager_name, @manager_mobile,
-            @staff_name, @staff_mobile, @created_by, @created_date, @now, @now)`
+          `INSERT INTO leads (owner_id, business_name, business_type, outlets, status, city, area,
+            sub_area, address, latitude, longitude, owner_name, owner_mobile, manager_name,
+            manager_mobile, staff_name, staff_mobile, business_mobile, created_by, created_date,
+            created_at, updated_at)
+           VALUES (@owner_id, @business_name, @business_type, @outlets, @status, @city, @area,
+            @sub_area, @address, @latitude, @longitude, @owner_name, @owner_mobile, @manager_name,
+            @manager_mobile, @staff_name, @staff_mobile, @business_mobile, @created_by, @created_date,
+            @now, @now)`
         )
         .run({ ...lead, owner_id: ownerId, created_by: req.user.id, created_date: today, now });
       const newLead = q.leadById.get(info.lastInsertRowid);
@@ -488,6 +554,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       if (req.user.role !== 'admin') throw new HttpError(403, 'Only the admin can reassign leads.');
       changes.owner_id = activeUserOr400(body.owner_id).id;
     }
+    if (req.user.role !== 'admin' && req.user.city) delete changes.city;
+    if (changes.area && changes.city === undefined) changes.city = lead.city;
+    snapPlace(changes);
+    if (changes.city === lead.city && body.city === undefined) delete changes.city;
     requireOnePhone({ ...lead, ...changes });
     const keys = Object.keys(changes);
     if (keys.length) {
@@ -518,9 +588,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     const lead = getLeadOr404(req, req.params.id);
     const fu = parseFollowup(req.body || {}, today);
     const reason = str(req.body?.reason, 300);
-    const from = lead.next_followup_date ? `from ${U.prettyDate(lead.next_followup_date)} ` : '';
+    const when = (d, t) => U.prettyDate(d) + (t ? ` ${U.prettyTime(t)}` : '');
+    const from = lead.next_followup_date ? `from ${when(lead.next_followup_date, lead.next_followup_time)} ` : '';
     const comment = fu.next_followup_date
-      ? `Follow-up moved ${from}to ${U.prettyDate(fu.next_followup_date)}${reason ? ': ' + reason : ''}`
+      ? `Follow-up moved ${from}to ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
       : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
     db.transaction(() =>
       recordInteraction(lead, req.user.id, {
@@ -546,7 +617,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       .prepare(
         `SELECT ${LEAD_COLS}, ${LAST_COMMENT} FROM leads l JOIN users u ON u.id = l.owner_id
          WHERE ${scope.sql} AND ${cond}
-         ORDER BY l.next_followup_date, l.next_followup_type DESC, l.business_name COLLATE NOCASE`
+         ORDER BY ${FOLLOWUP_ORDER}`
       )
       .all(...scope.params, ...params);
   }
@@ -594,15 +665,23 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     const totals = db
       .prepare(
         `SELECT COUNT(*) AS leads,
-           SUM(l.status = 'converted') AS converted,
+           SUM(l.status IN ('converted', 'setup_done')) AS converted,
            SUM(l.status = 'interested') AS interested
          FROM leads l WHERE ${scope.sql}`
       )
       .get(...scope.params);
 
+    const pipeline = Object.fromEntries(STATUSES.map((st) => [st, 0]));
+    for (const r of db
+      .prepare(`SELECT l.status, COUNT(*) AS n FROM leads l WHERE ${scope.sql} GROUP BY l.status`)
+      .all(...scope.params)) {
+      pipeline[r.status] = r.n;
+    }
+
     const out = {
       today,
       tomorrow,
+      pipeline,
       overdue,
       due_today: dueToday,
       due_tomorrow: dueTomorrow,
@@ -627,7 +706,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
             (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.next_followup_date = @today) AS due_today,
             (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.next_followup_date < @today) AS overdue,
             (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id) AS leads,
-            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.status = 'converted') AS converted
+            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.status IN ('converted', 'setup_done')) AS converted
            FROM users u WHERE u.active = 1
            ORDER BY u.role = 'admin', u.name COLLATE NOCASE`
         )
@@ -675,13 +754,15 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
     }
     if (q.userByUsername.get(username)) throw new HttpError(400, 'That username is taken.');
     const role = b.role === 'admin' ? 'admin' : 'sales';
+    const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
+    if (role === 'sales' && !city) throw new HttpError(400, 'Choose the city this salesperson works in.');
     checkPasswordStrength(b.password);
     const mobile = phone(b.mobile, 'Mobile');
     const info = db
       .prepare(
-        'INSERT INTO users (name, username, mobile, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)'
+        'INSERT INTO users (name, username, mobile, city, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
       )
-      .run(name, username, mobile, await hashPassword(b.password), role, U.nowIso());
+      .run(name, username, mobile, city, await hashPassword(b.password), role, U.nowIso());
     res.status(201).json({ user: publicUser(q.userById.get(info.lastInsertRowid)) });
   });
 
@@ -695,6 +776,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       if (!changes.name) throw new HttpError(400, 'Name is required.');
     }
     if (b.mobile !== undefined) changes.mobile = phone(b.mobile, 'Mobile');
+    if (b.city !== undefined) {
+      changes.city = snapPlace({ city: clean(str(b.city, 80)) }).city;
+      if (!changes.city && (b.role || user.role) === 'sales') throw new HttpError(400, 'A salesperson needs a city.');
+    }
     if (b.role !== undefined) changes.role = b.role === 'admin' ? 'admin' : 'sales';
     if (b.active !== undefined) changes.active = b.active ? 1 : 0;
     if (b.password !== undefined) {
@@ -746,17 +831,21 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
       ['id', 'ID'],
       ['business_name', 'Business'],
       ['business_type', 'Type'],
+      ['outlets', 'Outlets'],
       ['status', 'Status'],
       ['city', 'City'],
       ['area', 'Area'],
-      ['address', 'Address'],
+      ['sub_area', 'Sub-area / road'],
+      ['address', 'Shop no. / building'],
       ['owner_name', 'Owner'],
       ['owner_mobile', 'Owner mobile'],
       ['manager_name', 'Manager'],
       ['manager_mobile', 'Manager mobile'],
       ['staff_name', 'Staff'],
       ['staff_mobile', 'Staff mobile'],
+      ['business_mobile', 'Business number'],
       ['next_followup_date', 'Next follow-up'],
+      ['next_followup_time', 'Follow-up time'],
       ['next_followup_type', 'Follow-up type'],
       ['next_followup_note', 'Follow-up note'],
       ['last_contact_date', 'Last contact'],

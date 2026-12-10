@@ -49,6 +49,13 @@ function prettyDate(dateStr) {
   });
 }
 
+/** "18:30" -> "6:30 pm", "09:00" -> "9 am" */
+function prettyTime(t) {
+  const [h, m] = t.split(':').map(Number);
+  const h12 = h % 12 || 12;
+  return `${h12}${m ? ':' + String(m).padStart(2, '0') : ''} ${h < 12 ? 'am' : 'pm'}`;
+}
+
 function nowIso() {
   return new Date().toISOString();
 }
@@ -111,6 +118,7 @@ module.exports = {
   monthStart,
   isDate,
   prettyDate,
+  prettyTime,
   nowIso,
   normalizePhone,
   phoneKey,

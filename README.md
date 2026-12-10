@@ -1,27 +1,34 @@
 # Rite CRM
 
-Internal CRM for a field sales team. Salespeople log the shops they visit, what was said, and when to come back or call. The home screen shows what's overdue, due today and due tomorrow, with a call button on every row.
+Internal CRM for a field sales team selling to restaurants, hotels, lodges, cafes, gyms, salons and spas. Salespeople log the businesses they visit, what was said, and when to come back or call. The home screen shows what's overdue, due today and due tomorrow, with a call button on every row.
 
 Works in any phone browser and can be added to the home screen like an app. One small Node.js server and one SQLite database file. No monthly software licence.
 
 ## What it does
 
-**For each lead (shop / business)**
-- Business name, type of business, status (new, interested, converted, not interested)
-- City, area within the city, address or landmark, and an optional GPS pin from the phone
-- Owner, manager and staff: name and mobile for each (at least one mobile required)
+**For each lead (business)**
+- Business name; type (Restaurant, Hotel, Lodge, Cafe, Gym, Salon, Spa, or Other with the type typed in); number of outlets
+- Stage: New → Interested → Quotation sent → Converted (deal closed, setup still to do) → Setup done, or Not interested
+- Place: city, main area (Powai, Thane, Mulund…), sub-area or road, shop number or landmark, and an optional GPS pin
+- Owner, manager and staff: name and mobile for each, plus a business number (shop or office phone) for when nobody gives a personal number. At least one number is required.
 - Full history: every visit and call with date, who you met, what they said, and the next follow-up
-- Tap to call (opens the phone dialer) or WhatsApp any contact; "Directions" opens Google Maps
+- Tap to call (opens the phone dialer) or WhatsApp any mobile; landlines get a call button only. "Directions" opens Google Maps.
+
+**Cities and areas**
+- The admin sets each salesperson's city when adding them. Every lead they add goes under that city; they never type it.
+- The main area carries over from the salesperson's last lead, because people work one area at a time. They change it when they move.
+- Area names are suggested as you type and spelling is matched to what's already saved ("powai" becomes "Powai"), so lists and filters group correctly. A salesperson sees area names from their own city only, never other people's leads.
 
 **Follow-ups**
-- Each visit or call sets the next follow-up: a date, visit or call, and a note ("bring price list")
-- Home screen: overdue, today, tomorrow, and a count for the rest of the week
+- Each visit or call sets the next follow-up: later today at a time, tomorrow, in 3 days, in a week, any date, or no follow-up; visit or call; and what to do next (Send quotation, Give demo, Meet the owner, Closing, Setup, Collect payment, or typed)
+- Home screen: overdue, today (sorted by time), tomorrow, a count for the rest of the week, and the pipeline with a count per stage
+- Leads screen: filter by stage, area and follow-up; sort by most outlets to see the biggest businesses first
 - Plan screen: a 14-day strip with a count per day; tap a day to see that day's list
 - Change the date without logging a visit ("shop was closed"); the change is kept in history
 
 **Access**
 - The admin creates accounts. Salespeople see only their own leads; the admin sees everyone's and can filter by person.
-- Admin can reassign one lead or all of someone's leads, deactivate an account (signs them out at once), reset passwords, delete leads, export everything to CSV (opens in Excel), and download a full backup.
+- Admin can set or change a salesperson's city, reassign one lead or all of someone's leads, deactivate an account (signs them out at once), reset passwords, delete leads, export everything to CSV (opens in Excel), and download a full backup.
 - Salespeople cannot delete leads, export data, or see who else has which shop. If they enter a number that another salesperson already has, they get a warning without any details.
 
 **Small things that matter in the field**
@@ -49,7 +56,9 @@ To try it with demo data first (on an empty database):
 npm run seed
 ```
 
-Demo logins: `admin` / `admin-demo-1`, `ravi` / `ravi-demo-1`, `priya` / `priya-demo-1`. Delete the `data/` folder to start fresh.
+Demo logins: `admin` / `admin-demo-1`, `ravi` / `ravi-demo-1` (Mumbai), `priya` / `priya-demo-1` (Pune). The sample businesses are in `demo/sample-data.js`. Delete the `data/` folder to start fresh.
+
+Upgrading from the first version: the database upgrades itself on start and keeps every lead and visit. Existing salespeople have no city until you set one on the **Team** tab; until then they type the city themselves.
 
 ## Put it online for the team
 
@@ -79,7 +88,7 @@ Everything is in one file (`rite-crm.db`). From **Team → My account**, the adm
 npm test
 ```
 
-The tests cover login, the rule that salespeople can't see or change each other's data, admin-only actions, follow-up dates, reassignment, deactivation and CSV export.
+The tests cover login, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin
@@ -90,7 +99,9 @@ Code layout:
 
 ## Not in version 1
 
-- **Push reminders when the app is closed.** The reminder today is the home screen and the red badge when you open it. A 9 am WhatsApp or SMS summary per salesperson is the most reliable next step; it needs a paid messaging provider.
+- **Push reminders when the app is closed.** The reminder today is the home screen and the red badge when you open it. "Later today at 7 pm" shows on the home screen but does not ring. A 9 am WhatsApp or SMS summary per salesperson is the most reliable next step; it needs a paid messaging provider.
 - **Calling from a company number with call recording.** Calls go out from the salesperson's own phone. Company-number calling needs a cloud telephony provider and is billed per minute.
 - **Offline entry.** Saving needs signal. Unsaved text is kept on the phone, but nothing is queued for later.
+- Quotation amount (₹) per lead, so the pipeline shows value and not just counts.
+- A reason when a lead is marked Not interested (price, already has software, too small…).
 - Photos (shop front, visiting card), Excel import of an existing list, map view, and monthly targets per salesperson.

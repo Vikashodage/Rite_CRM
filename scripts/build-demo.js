@@ -12,6 +12,7 @@ const font = (file) =>
 
 let css = read('public/app.css').replace(/url\("\/fonts\/([^"]+)"\)/g, (_, f) => font(f));
 const js = read('public/app.js');
+const sample = read('demo/sample-data.js');
 const mock = read('demo/mock-api.js');
 const inlineSafe = (s) => s.replace(/<\/script/gi, '<\\/script');
 
@@ -29,7 +30,7 @@ const html = `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#1d3a9c">
 <title>Rite CRM preview</title>
-<meta name="claude:search" content="Clickable preview of a field sales CRM running on sample shops and salespeople. Log in as the admin or a salesperson, see overdue, today and tomorrow follow-ups, add a shop visit, log calls and plan the next two weeks. Looks like a phone app with blue ink, ruled lists and rubber-stamp dates.">
+<meta name="claude:search" content="Clickable preview of a field sales CRM for selling to restaurants, hotels, cafes, gyms, salons and spas, running on sample data. Log in as the admin or a salesperson, see overdue, today and tomorrow follow-ups and the sales pipeline, add a visit, log calls and plan the next two weeks. Looks like a phone app with blue ink, ruled lists and rubber-stamp dates.">
 <style>
 /* VOICE: plain, practical, for salespeople between shop visits.
    IDEA: a salesperson's duplicate order book and daybook.
@@ -43,6 +44,9 @@ ${demoCss}
 <body>
 <div id="app" class="boot">Loading…</div>
 <div id="toast" role="status" aria-live="polite"></div>
+<script>
+${inlineSafe(sample)}
+</script>
 <script>
 ${inlineSafe(mock)}
 </script>

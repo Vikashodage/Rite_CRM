@@ -77,23 +77,84 @@ const MIGRATIONS = [
   CREATE INDEX interactions_lead ON interactions(lead_id);
   CREATE INDEX interactions_user_date ON interactions(user_id, date);
   `,
+
+  // v2: salesperson's city, sub-area, business number, outlets, follow-up time,
+  // and a longer pipeline (quotation sent, setup done). SQLite can't change a
+  // CHECK constraint in place, so the leads table is rebuilt with its data.
+  `
+  ALTER TABLE users ADD COLUMN city TEXT;
+  ALTER TABLE interactions ADD COLUMN next_followup_time TEXT;
+
+  CREATE TABLE leads_v2 (
+    id                 INTEGER PRIMARY KEY,
+    owner_id           INTEGER NOT NULL REFERENCES users(id),
+    business_name      TEXT NOT NULL,
+    business_type      TEXT,
+    outlets            INTEGER,
+    status             TEXT NOT NULL DEFAULT 'new'
+                       CHECK (status IN ('new', 'interested', 'quotation_sent', 'converted',
+                                         'setup_done', 'not_interested')),
+    city               TEXT,
+    area               TEXT,
+    sub_area           TEXT,
+    address            TEXT,
+    latitude           REAL,
+    longitude          REAL,
+    owner_name         TEXT,
+    owner_mobile       TEXT,
+    manager_name       TEXT,
+    manager_mobile     TEXT,
+    staff_name         TEXT,
+    staff_mobile       TEXT,
+    business_mobile    TEXT,
+    next_followup_date TEXT,
+    next_followup_time TEXT,
+    next_followup_type TEXT CHECK (next_followup_type IN ('visit', 'call')),
+    next_followup_note TEXT,
+    last_contact_date  TEXT,
+    created_by         INTEGER REFERENCES users(id),
+    created_date       TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+  );
+  INSERT INTO leads_v2 (id, owner_id, business_name, business_type, status, city, area, address,
+    latitude, longitude, owner_name, owner_mobile, manager_name, manager_mobile, staff_name,
+    staff_mobile, next_followup_date, next_followup_type, next_followup_note, last_contact_date,
+    created_by, created_date, created_at, updated_at)
+  SELECT id, owner_id, business_name, business_type, status, city, area, address,
+    latitude, longitude, owner_name, owner_mobile, manager_name, manager_mobile, staff_name,
+    staff_mobile, next_followup_date, next_followup_type, next_followup_note, last_contact_date,
+    created_by, created_date, created_at, updated_at
+  FROM leads;
+  DROP TABLE leads;
+  ALTER TABLE leads_v2 RENAME TO leads;
+  CREATE INDEX leads_owner ON leads(owner_id);
+  CREATE INDEX leads_followup ON leads(next_followup_date);
+  CREATE INDEX leads_created ON leads(created_date);
+  CREATE INDEX leads_city_area ON leads(city, area);
+  `,
 ];
 
 function openDb(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
   const db = new Database(file);
   db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 5000');
 
+  // Foreign keys stay off while migrating: rebuilding a table must not
+  // cascade-delete the rows that point at it (visit history).
+  db.pragma('foreign_keys = OFF');
   const current = db.pragma('user_version', { simple: true });
   for (let v = current; v < MIGRATIONS.length; v++) {
     db.transaction(() => {
       db.exec(MIGRATIONS[v]);
+      const broken = db.pragma('foreign_key_check');
+      if (broken.length) throw new Error(`Migration ${v + 1} broke ${broken.length} references.`);
       db.pragma(`user_version = ${v + 1}`);
     })();
   }
+  db.pragma('foreign_keys = ON');
   return db;
 }
 
-module.exports = { openDb };
+module.exports = { openDb, MIGRATIONS };

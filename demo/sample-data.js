@@ -1,0 +1,151 @@
+/* Made-up businesses and people for trying the app. Used by `npm run seed` (real
+   server) and by the preview page (demo/mock-api.js). Any match with a real
+   business is a coincidence.
+   Dates are days from today: 0 = today, 1 = tomorrow, -2 = two days ago. */
+(function (root, make) {
+  if (typeof module === 'object' && module.exports) module.exports = make();
+  else root.RITE_SAMPLE = make();
+})(this, () => ({
+  users: [
+    { username: 'ravi', name: 'Ravi Patil', password: 'ravi-demo-1', mobile: '9822000001', city: 'Mumbai' },
+    { username: 'priya', name: 'Priya Deshmukh', password: 'priya-demo-1', mobile: '9822000002', city: 'Pune' },
+  ],
+  // `visits` are oldest first. The last visit's status and next step become the lead's current ones.
+  leads: [
+    // ---- Ravi, Mumbai ----
+    {
+      by: 'ravi', name: 'Spice Route Kitchen', type: 'Restaurant', outlets: 3,
+      area: 'Powai', sub_area: 'Hiranandani Gardens', address: 'Shop 4, Glen Croft building',
+      owner: ['Arjun Mehta', '9820011101'], manager: ['Sameer Khan', '9820011102'],
+      visits: [
+        { ago: -6, kind: 'visit', met: 'manager', said: 'Manager likes the idea. Owner decides, comes in on weekdays after 6 pm.', status: 'new' },
+        { ago: -2, kind: 'visit', met: 'owner', said: 'Owner saw the billing demo. Wants one price for all 3 outlets. Asked us to send it this evening.', status: 'interested',
+          next: { in: 0, time: '18:30', type: 'call', note: 'Send quotation' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Brew Street Cafe', type: 'Cafe', outlets: 1,
+      area: 'Powai', sub_area: 'Chandivali Farm Road', business: '02228470011',
+      manager: ['Rohan D’Souza', null],
+      visits: [
+        { ago: -1, kind: 'visit', met: 'manager', said: 'Manager would not give his number. Owner comes on Saturdays only. Left a brochure.', status: 'new',
+          next: { in: 1, type: 'visit', note: 'Meet the owner' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Lakeview Residency', type: 'Hotel', outlets: 1,
+      area: 'Powai', sub_area: 'Saki Vihar Road', owner: ['Vikram Shetty', '9820011103'],
+      visits: [
+        { ago: -8, kind: 'visit', met: 'owner', said: 'Running 40 rooms on Excel. Interested in front desk and billing together.', status: 'interested' },
+        { ago: -3, kind: 'call', met: 'owner', said: 'Sent the quotation on WhatsApp. He will discuss with his partner.', status: 'quotation_sent',
+          next: { in: 3, type: 'call', note: 'Closing' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Iron Den Fitness', type: 'Gym', outlets: 2,
+      area: 'Thane', sub_area: 'Ghodbunder Road', manager: ['Kunal Joshi', '9820011104'], staff: ['Front desk', '9820011105'],
+      visits: [
+        { ago: -6, kind: 'visit', met: 'manager', said: 'Using paper registers for 600 members. Manager keen, owner decides.', status: 'interested',
+          next: { in: -2, type: 'visit', note: 'Meet the owner' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Glow Salon', type: 'Salon', outlets: 4,
+      area: 'Thane', sub_area: 'Naupada', owner: ['Neha Kapoor', '9820011106'],
+      visits: [
+        { ago: -12, kind: 'visit', met: 'owner', said: 'Wants appointment booking and staff commission report.', status: 'interested' },
+        { ago: -9, kind: 'visit', met: 'owner', said: 'Signed for all 4 outlets. Start setup at the Naupada branch first.', status: 'converted',
+          next: { in: 1, time: '11:00', type: 'visit', note: 'Setup' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Sai Krupa Lodge', type: 'Lodge', outlets: 1,
+      area: 'Thane', sub_area: 'Station Road', business: '02225401122', staff: ['Reception', null],
+      visits: [
+        { ago: -4, kind: 'visit', met: 'staff', said: 'Owner is happy with the register. Not interested for now.', status: 'not_interested' },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Royal Biryani House', type: 'Restaurant', outlets: 6,
+      area: 'Thane', sub_area: 'Majiwada', owner: ['Imran Shaikh', '9820011107'],
+      visits: [
+        { ago: -10, kind: 'visit', met: 'owner', said: 'Big chain, 6 outlets. Unhappy with current software support.', status: 'interested' },
+        { ago: -7, kind: 'call', met: 'owner', said: 'Quotation sent for 6 outlets with a central kitchen.', status: 'quotation_sent',
+          next: { in: -1, type: 'call', note: 'Closing' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Tandoor Nights', type: 'Restaurant', outlets: 2,
+      area: 'Mulund', sub_area: 'LBS Marg', owner: ['Harpreet Singh', '9820011108'],
+      visits: [
+        { ago: -3, kind: 'visit', met: 'owner', said: 'Asked for a live demo when the dinner staff is in.', status: 'interested',
+          next: { in: 0, time: '16:00', type: 'visit', note: 'Give demo' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Fresh Bake Cafe', type: 'Cafe', outlets: 1,
+      area: 'Mulund', sub_area: 'Mulund West station road', manager: ['Anita Rao', '9820011109'],
+      visits: [
+        { ago: 0, kind: 'visit', met: 'manager', said: 'Small cafe, price sensitive. Call next week after salary day.', status: 'new',
+          next: { in: 7, type: 'call' } },
+      ],
+    },
+    {
+      by: 'ravi', name: 'Zen Spa', type: 'Spa', outlets: 1,
+      area: 'Mulund', sub_area: 'Panch Rasta', owner: ['Meera Iyer', '9820011110'],
+      visits: [
+        { ago: -20, kind: 'visit', met: 'owner', said: 'Signed up.', status: 'converted' },
+        { ago: -14, kind: 'visit', met: 'owner', said: 'Setup done, staff trained.', status: 'setup_done' },
+      ],
+    },
+    // ---- Priya, Pune ----
+    {
+      by: 'priya', name: 'Misal Corner', type: 'Restaurant', outlets: 2,
+      area: 'Kothrud', sub_area: 'Karve Road', owner: ['Prakash More', '9833011111'],
+      visits: [
+        { ago: -3, kind: 'visit', met: 'owner', said: 'Wants a quotation for both outlets with a kitchen display.', status: 'interested',
+          next: { in: 0, type: 'call', note: 'Send quotation' } },
+      ],
+    },
+    {
+      by: 'priya', name: 'Peak Fitness Studio', type: 'Gym', outlets: 1,
+      area: 'Baner', sub_area: 'Baner Road', manager: ['Sneha Kulkarni', '9833011112'],
+      visits: [
+        { ago: -1, kind: 'visit', met: 'manager', said: 'Owner back from Goa tomorrow. Manager will set a meeting.', status: 'new',
+          next: { in: 1, type: 'visit', note: 'Meet the owner' } },
+      ],
+    },
+    {
+      by: 'priya', name: 'Green Bean Cafe', type: 'Cafe', outlets: 5,
+      area: 'Koregaon Park', sub_area: 'Lane 6', owner: ['Farhan Khan', '9833011113'],
+      visits: [
+        { ago: -4, kind: 'visit', met: 'owner', said: 'Quotation shared for 5 outlets. Comparing with one more vendor.', status: 'quotation_sent',
+          next: { in: 3, type: 'visit', note: 'Closing' } },
+      ],
+    },
+    {
+      by: 'priya', name: 'Hotel Shivneri Inn', type: 'Hotel', outlets: 1,
+      area: 'Kothrud', sub_area: 'Paud Road', owner: ['Sunil Jadhav', '9833011114'],
+      visits: [
+        { ago: -8, kind: 'visit', met: 'owner', said: 'Paid the advance. Setup on the weekend.', status: 'converted',
+          next: { in: 2, type: 'visit', note: 'Setup' } },
+      ],
+    },
+    {
+      by: 'priya', name: 'Bodhi Spa', type: 'Spa', outlets: 1,
+      area: 'Koregaon Park', sub_area: 'North Main Road', business: '02026150099', staff: ['Reception', null],
+      visits: [
+        { ago: -5, kind: 'call', met: 'staff', said: 'Reception asked us to call the manager on Monday.', status: 'new',
+          next: { in: -1, type: 'call' } },
+      ],
+    },
+    {
+      by: 'priya', name: 'Style Studio', type: 'Salon', outlets: 2,
+      area: 'Baner', sub_area: 'Balewadi High Street', owner: ['Kavya Nair', '9833011115'],
+      visits: [
+        { ago: 0, kind: 'visit', met: 'owner', said: 'Liked the demo video. Call tomorrow after lunch.', status: 'interested',
+          next: { in: 1, time: '14:00', type: 'call', note: 'Give demo' } },
+      ],
+    },
+  ],
+}));
