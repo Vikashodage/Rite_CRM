@@ -1885,6 +1885,113 @@
   // ------------------------------------------------------------------
   // Me
   // ------------------------------------------------------------------
+  // ------------------------------------------------------------------
+  // Reminders on the phone (push notifications)
+  // ------------------------------------------------------------------
+  function pushSupport() {
+    if (window.RITE_PREVIEW) return 'preview';
+    let sw = null;
+    try { sw = navigator.serviceWorker; } catch { /* sandboxed frame */ }
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
+    const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+    if (!window.isSecureContext || !sw) return 'no-https';
+    // iPhone shows reminders only for the app added to the home screen (iOS 16.4 and later).
+    if (!('PushManager' in window) || !('Notification' in window)) return ios && !standalone ? 'ios-home' : 'unsupported';
+    return 'ok';
+  }
+  async function pushReg() {
+    const wait = new Promise((resolve, reject) => setTimeout(() => reject(new Error('The app is still installing on this phone. Try again in a minute.')), 8000));
+    const reg = await Promise.race([navigator.serviceWorker.ready, wait]);
+    return { reg, sub: await reg.pushManager.getSubscription() };
+  }
+  const bytesB64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const b64uBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  async function pushOn() {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      throw new Error(perm === 'denied'
+        ? 'Notifications are blocked for Rite CRM on this phone. Allow them in the phone settings, then try again.'
+        : 'Tap Allow when the phone asks, to get reminders.');
+    }
+    const { key } = await api('GET', '/push/key');
+    let { reg, sub } = await pushReg();
+    // A subscription made for another server key can't receive this server's reminders.
+    if (sub && sub.options.applicationServerKey && bytesB64u(sub.options.applicationServerKey) !== key) {
+      await sub.unsubscribe();
+      sub = null;
+    }
+    if (!sub) {
+      try {
+        sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uBytes(key) });
+      } catch (err) {
+        throw new Error(`This browser couldn't turn on reminders (${err.message}). On Android use Chrome; on iPhone use the app on your home screen.`);
+      }
+    }
+    await api('POST', '/push/subscribe', sub.toJSON());
+  }
+  async function pushOff({ server = true } = {}) {
+    const { sub } = await pushReg();
+    if (!sub) return;
+    if (server) await api('POST', '/push/unsubscribe', { endpoint: sub.endpoint });
+    await sub.unsubscribe();
+  }
+  // On start: keep the server's record of this phone up to date (and with whoever is logged in now).
+  async function pushRelink() {
+    if (pushSupport() !== 'ok' || Notification.permission !== 'granted' || net.offline) return;
+    try {
+      const { sub } = await pushReg();
+      if (sub) await api('POST', '/push/subscribe', sub.toJSON());
+    } catch { /* tried again next start */ }
+  }
+
+  async function renderPushBox() {
+    const box = qs('#push-box');
+    if (!box) return;
+    const support = pushSupport();
+    const say = (body) => { box.innerHTML = toHtml(body); };
+    if (support === 'preview') return say(html`<p class="small muted">Reminders work in the app on your phone, not in this preview.</p>`);
+    if (support === 'ios-home') {
+      return say(html`<p class="small">On iPhone, reminders work only in the app on your home screen. In Safari tap the Share button, then "Add to Home Screen", open Rite CRM from the home screen, and come back here. Needs iOS 16.4 or later.</p>`);
+    }
+    if (support !== 'ok') {
+      return say(html`<p class="small muted">${support === 'no-https'
+        ? 'Reminders need the app opened from its secure (https://) address.'
+        : "This browser can't show reminders. On Android use Chrome; on iPhone use the app on your home screen."}</p>`);
+    }
+    let sub = null;
+    try { ({ sub } = await pushReg()); } catch (err) { return say(html`<p class="small muted">${err.message}</p>`); }
+    const time = state.pushTime ? fmtTime(state.pushTime) : '9 am';
+    const what = `today's follow-ups at ${time}, and a reminder 15 minutes before any follow-up with a time`;
+    if (Notification.permission === 'denied') {
+      return say(html`<p class="small">Notifications are blocked for Rite CRM on this phone. To get ${what}, allow notifications for this app in the phone's settings, then come back here.</p>`);
+    }
+    if (sub && Notification.permission === 'granted') {
+      say(html`<p class="small"><strong>On for this phone.</strong> You get ${what}, even when the app is closed.</p>
+        <div class="btn-row"><button class="btn small secondary" type="button" id="push-test">Send a test</button>
+        <button class="btn small secondary" type="button" id="push-off">Turn off</button></div>`);
+    } else {
+      say(html`<p class="small">Get ${what}, even when the app is closed.</p>
+        <div class="btn-row"><button class="btn small" type="button" id="push-on">Turn on reminders</button></div>`);
+    }
+    const act = (sel, fn) => on(sel, 'click', async (e) => {
+      e.currentTarget.disabled = true;
+      try { await fn(); } catch (err) { toast(err.message); }
+      renderPushBox();
+    });
+    act('#push-on', async () => { await pushOn(); toast('Reminders are on for this phone'); });
+    act('#push-off', async () => { await pushOff(); toast('Reminders are off for this phone'); });
+    act('#push-test', async () => {
+      let r = await api('POST', '/push/test');
+      if (!r.sent) {
+        // The push service no longer knows this phone: subscribe afresh and try once more.
+        await pushOff({ server: false });
+        await pushOn();
+        r = await api('POST', '/push/test');
+      }
+      toast(r.sent ? 'Test sent. It should appear in a few seconds.' : "The test didn't go through. Check this phone has signal, then try again.");
+    });
+  }
+
   function viewMe() {
     const u = state.user;
     shell({
@@ -1903,6 +2010,8 @@
             <a class="btn secondary" href="#/backups">Backups</a>
           </div>` : html`<h2 class="section-head"><span>My numbers</span></h2>
           <div class="detail-actions"><a class="btn secondary" href="#/reports">My report: visits, calls and wins</a></div>`}
+        <h2 class="section-head"><span>Reminders on this phone</span></h2>
+        <div class="pad push-box" id="push-box"><p class="small muted">Checking…</p></div>
         ${u.role === 'admin' ? html`<details class="panel"><summary>Change password</summary><div class="inner">
           <form id="pw" novalidate>
             ${field('Current password', html`<input class="input" type="password" name="current" autocomplete="current-password" required>`)}
@@ -1922,6 +2031,10 @@
         </div></details>
         <div class="detail-actions"><button class="btn danger" type="button" id="logout">Log out</button></div>`,
     });
+    renderPushBox();
+    if (!state.pushTime && pushSupport() === 'ok') {
+      api('GET', '/push/key').then((k) => { state.pushTime = k.time; renderPushBox(); }).catch(() => {});
+    }
     on('#pin', 'submit', async (e) => {
       e.preventDefault();
       const form = e.target;
@@ -1951,6 +2064,9 @@
       const wasAdmin = isAdmin();
       const waiting = outbox().length;
       if (waiting && !confirm(`${plural(waiting, 'save')} made without signal ${waiting === 1 ? 'has' : 'have'} not been sent yet. Logging out deletes ${waiting === 1 ? 'it' : 'them'} from this phone. Log out anyway?`)) return;
+      // Stop this phone's reminders for this person (the next person turns on their own).
+      const reminding = pushSupport() === 'ok' && Notification.permission === 'granted';
+      if (reminding && !net.offline) await pushOff().catch(() => {});
       try {
         await api('POST', '/logout');
       } catch (err) {
@@ -2717,6 +2833,7 @@
     }
     route();
     syncOutbox();
+    pushRelink();
   }
 
   window.addEventListener('hashchange', route);
@@ -2738,6 +2855,16 @@
       syncOutbox();
     } catch { /* offline: keep what is on screen */ }
   });
+
+  // A tapped reminder, while the app is already open: go to its lead.
+  try {
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.addEventListener('message', (e) => {
+        const go = e.data && e.data.go;
+        if (typeof go === 'string' && /^#\/[\w/?=&.-]*$/.test(go)) location.hash = go;
+      });
+    }
+  } catch { /* sandboxed frame */ }
 
   // Keep the app and recent data on the phone, so it opens and can save without signal.
   // Needs HTTPS (or this computer); the preview page runs without it.

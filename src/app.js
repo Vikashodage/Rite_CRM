@@ -26,6 +26,7 @@ const { createAudit, registerHistory, NEXT_LEAD_ID } = require('./history');
 const { createBackups } = require('./backup');
 const { registerReports } = require('./reports');
 const { registerImport } = require('./import');
+const { createReminders } = require('./push');
 const U = require('./util');
 const { HttpError, str } = U;
 
@@ -78,7 +79,7 @@ const LAST_COMMENT = `COALESCE((SELECT i.comment FROM interactions i
   CASE WHEN l.import_id IS NOT NULL THEN (SELECT i.comment FROM interactions i
     WHERE i.lead_id = l.id AND i.kind = 'note' ORDER BY i.id LIMIT 1) END) AS last_comment`;
 
-function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKey, env = process.env, backupDir }) {
+function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKey, env = process.env, backupDir, push = {} }) {
   const app = express();
   const auth = createAuth(db);
   const limiter = createLoginLimiter();
@@ -1360,6 +1361,11 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
 
   registerReports(api, { db, requireUser, ownerFilter });
   registerImport(api, { db, q, audit, requireAdmin, parseLead, snapPlace, statusLabels: STATUS_LABELS });
+
+  // Reminders on the phone (push). `push` lets tests stand in for the push service.
+  const reminders = createReminders({ db, env, ...push });
+  reminders.register(api, { requireUser });
+  app.locals.reminders = reminders;
 
   api.get('/backups', requireAdmin, (req, res) => res.json(backups.status()));
 

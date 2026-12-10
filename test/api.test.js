@@ -651,7 +651,7 @@ async function freshServer(opts = {}) {
   const at = `http://127.0.0.1:${srv.address().port}`;
   const boss = client(at);
   await boss.login('boss', 'boss-password-1');
-  return { db: fdb, at, boss, close: () => (srv.close(), fdb.close()) };
+  return { db: fdb, at, boss, reminders: app.locals.reminders, close: () => (srv.close(), fdb.close()) };
 }
 
 test('login limiter: per address, per account across addresses, long names, bounded memory', () => {
@@ -1199,6 +1199,164 @@ test('offline saves: sending the same save twice adds it once; the day it was sa
     assert.equal(old.status, 400);
     assert.match(old.data.error, /in the past/);
     assert.equal((await c.post('/leads', { business_name: 'Odd key', business_mobile: '9822000305' }, { headers: { 'Idempotency-Key': 'bad key!' } })).status, 400);
+  } finally {
+    f.close();
+  }
+});
+
+test('reminders: messages are encrypted and signed to the Web Push standard', () => {
+  const crypto = require('crypto');
+  const ece = require('http_ece');
+  const { encrypt, vapidAuth, loadKeys, checkSubscription } = require('../src/push');
+  // The phone's side: its key pair and secret.
+  const phone = crypto.createECDH('prime256v1');
+  phone.generateKeys();
+  const auth = crypto.randomBytes(16);
+  const msg = JSON.stringify({ title: 'Call at 4:30 pm: Sharma Sweets', body: 'Bring the price list ₹' });
+  const box = encrypt(msg, phone.getPublicKey('base64url'), auth.toString('base64url'));
+  // Decrypted by an independent implementation (by the standard's author).
+  const plain = ece.decrypt(box, { version: 'aes128gcm', privateKey: phone, authSecret: auth.toString('base64url') });
+  assert.equal(plain.toString(), msg);
+  assert.notEqual(box.toString('latin1').includes('Sharma'), true, 'the push service sees no text');
+
+  // VAPID: a JWT signed with the server key, for the push service's origin.
+  const keys = loadKeys(':memory:', {});
+  const h = vapidAuth('https://fcm.googleapis.com/fcm/send/abc', keys, 'https://crm.example.com', Date.UTC(2026, 0, 1));
+  const [, t, k] = h.match(/^vapid t=([^,]+), k=(\S+)$/);
+  assert.equal(k, keys.publicKey);
+  const [head, body, sig] = t.split('.');
+  assert.deepEqual(JSON.parse(Buffer.from(head, 'base64url')), { typ: 'JWT', alg: 'ES256' });
+  assert.deepEqual(JSON.parse(Buffer.from(body, 'base64url')), { aud: 'https://fcm.googleapis.com', exp: Date.UTC(2026, 0, 1) / 1000 + 43200, sub: 'https://crm.example.com' });
+  const pub = Buffer.from(k, 'base64url');
+  const verifyKey = crypto.createPublicKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', x: pub.subarray(1, 33).toString('base64url'), y: pub.subarray(33).toString('base64url') } });
+  assert.ok(crypto.verify('sha256', Buffer.from(`${head}.${body}`), { key: verifyKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(sig, 'base64url')));
+
+  // Only the browsers' push services, and real keys.
+  const ok = { endpoint: 'https://fcm.googleapis.com/fcm/send/x1', keys: { p256dh: phone.getPublicKey('base64url'), auth: auth.toString('base64url') } };
+  assert.equal(checkSubscription(ok).endpoint, ok.endpoint);
+  assert.ok(checkSubscription({ ...ok, endpoint: 'https://web.push.apple.com/QOk' }));
+  assert.ok(checkSubscription({ ...ok, endpoint: 'https://wns2-pn1p.notify.windows.com/w/?token=x' }));
+  for (const endpoint of ['http://fcm.googleapis.com/x', 'https://evil.example.com/x', 'https://fcm.googleapis.com.evil.com/x', 'https://169.254.169.254/latest', 'not a url']) {
+    assert.throws(() => checkSubscription({ ...ok, endpoint }), /isn't supported|invalid reminder address/, endpoint);
+  }
+  assert.throws(() => checkSubscription({ ...ok, keys: { ...ok.keys, auth: 'short' } }), /invalid reminder keys/);
+  const offCurve = Buffer.alloc(65, 7);
+  offCurve[0] = 4;
+  assert.throws(() => checkSubscription({ ...ok, keys: { ...ok.keys, p256dh: offCurve.toString('base64url') } }), /invalid reminder keys/);
+});
+
+test('reminders: 9 am summary and 15 minutes before a timed follow-up, each sent once', async () => {
+  const crypto = require('crypto');
+  const ece = require('http_ece');
+  const inbox = [];
+  const gone = new Set();
+  const phones = new Map();
+  const fakePush = async (url, init) => {
+    if (gone.has(url)) return new Response('', { status: 410 });
+    const phone = phones.get(url);
+    const plain = ece.decrypt(Buffer.from(init.body), { version: 'aes128gcm', privateKey: phone.ecdh, authSecret: phone.auth });
+    inbox.push({ url, headers: init.headers, msg: JSON.parse(plain) });
+    return new Response('', { status: 201 });
+  };
+  const f = await freshServer({ push: { fetchImpl: fakePush, extraHosts: ['push.test'] } });
+  try {
+    const newPhone = (name) => {
+      const ecdh = crypto.createECDH('prime256v1');
+      ecdh.generateKeys();
+      const auth = crypto.randomBytes(16).toString('base64url');
+      const endpoint = `https://push.test/${name}`;
+      phones.set(endpoint, { ecdh, auth });
+      return { endpoint, keys: { p256dh: ecdh.getPublicKey('base64url'), auth } };
+    };
+    const boss = f.boss;
+    assert.equal((await boss.post('/users', { name: 'Ravi Patil', mobile: '9822000401', city: 'Mumbai', pin: '482913' })).status, 201);
+    assert.equal((await boss.post('/users', { name: 'Priya', mobile: '9822000402', city: 'Pune', pin: '731846' })).status, 201);
+    const ravi = client(f.at);
+    await ravi.pinLogin('9822000401', '482913');
+    const priya = client(f.at);
+    await priya.pinLogin('9822000402', '731846');
+
+    const tomorrow = U.addDays(U.today(), 1);
+    const lead = async (who, name, phone, fu) => {
+      const r = await who.post('/leads', {
+        business_name: name, business_type: 'Cafe', area: 'Powai', sub_area: 'Main road', owner_mobile: phone,
+        visit: { kind: 'visit', met_with: 'owner', comment: 'Met', status: 'interested', next_followup_date: tomorrow, next_followup_type: 'call', ...fu },
+      });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      return r.data.lead;
+    };
+    const timed = await lead(ravi, 'Sharma Sweets', '9822000411', { next_followup_time: '16:30', next_followup_note: 'Bring the price list' });
+    await lead(ravi, 'Hotel Blue', '9822000412', { next_followup_type: 'visit' });
+    const late = await lead(ravi, 'Old Cafe', '9822000413', {});
+    await lead(priya, 'Pune Bakery', '9822000414', {});
+    f.db.prepare('UPDATE leads SET next_followup_date = ? WHERE id = ?').run(U.addDays(tomorrow, -3), late.id);
+
+    // Turning reminders on: the key, a subscription, a test message.
+    const key = await ravi.get('/push/key');
+    assert.equal(key.status, 200);
+    assert.equal(Buffer.from(key.data.key, 'base64url').length, 65);
+    assert.equal(key.data.time, '09:00');
+    assert.equal((await ravi.post('/push/test')).status, 400, 'nothing to send to yet');
+    const bad = await ravi.post('/push/subscribe', { ...newPhone('x'), endpoint: 'https://attacker.example/x' });
+    assert.equal(bad.status, 400);
+    const raviPhone = newPhone('ravi');
+    assert.equal((await ravi.post('/push/subscribe', raviPhone)).status, 200);
+    assert.equal((await ravi.post('/push/subscribe', raviPhone)).data.phones, 1, 'same phone again is not a second one');
+    const t = await ravi.post('/push/test');
+    assert.equal(t.status, 200, JSON.stringify(t.data));
+    assert.equal(inbox.pop().msg.title, 'Reminders are on');
+    assert.equal((await priya.post('/push/subscribe', newPhone('priya'))).status, 200);
+    const bossPhone = newPhone('boss');
+    assert.equal((await boss.post('/push/subscribe', bossPhone)).status, 200);
+
+    const at = (hhmm) => new Date(`${tomorrow}T${hhmm}:00+05:30`);
+    const app = f.reminders;
+    assert.equal(await app.tick(at('08:59')), 0, 'nothing before 9');
+    assert.equal(await app.tick(at('09:00')), 3);
+    const byUrl = Object.fromEntries(inbox.splice(0).map((m) => [m.url.split('/').pop(), m]));
+    assert.equal(byUrl.ravi.msg.title, 'Today: 2 follow-ups, 1 overdue');
+    assert.match(byUrl.ravi.msg.body, /^Sharma Sweets \(call 4:30 pm\), Hotel Blue \(visit\) and 1 more$/);
+    assert.equal(byUrl.priya.msg.title, 'Today: 1 follow-up');
+    assert.doesNotMatch(byUrl.priya.msg.body, /Sharma|Hotel/, 'only her own leads');
+    assert.equal(byUrl.boss.msg.title, 'Team today: 3 follow-ups, 1 overdue');
+    assert.equal(byUrl.boss.msg.body, 'Ravi Patil 3, Priya 1');
+    assert.match(byUrl.ravi.headers.Authorization, /^vapid t=.+, k=/);
+    assert.equal(byUrl.ravi.headers['Content-Encoding'], 'aes128gcm');
+    assert.equal(await app.tick(at('09:01')), 0, 'once a day');
+    f.db.prepare("DELETE FROM reminders_sent WHERE key LIKE 'day:%'").run();
+    assert.equal(await app.tick(at('12:01')), 0, 'not sent more than 3 hours late');
+
+    // Timed follow-up: 15 minutes before, once.
+    assert.equal(await app.tick(at('16:14')), 0);
+    assert.equal(await app.tick(at('16:15')), 1);
+    const m = inbox.pop();
+    assert.equal(m.url, raviPhone.endpoint);
+    assert.deepEqual(m.msg, { title: 'Call at 4:30 pm: Sharma Sweets', body: 'Bring the price list', url: `/#/leads/${timed.id}`, tag: `lead-${timed.id}` });
+    assert.equal(await app.tick(at('16:20')), 0, 'not twice');
+    // Moved to a new time: reminded again for the new time.
+    assert.equal((await ravi.post(`/leads/${timed.id}/followup`, { next_followup_date: tomorrow, next_followup_time: '18:00', next_followup_type: 'visit' })).status, 200);
+    assert.equal(await app.tick(at('17:50')), 1);
+    assert.equal(inbox.pop().msg.title, 'Visit at 6 pm: Sharma Sweets');
+
+    // A phone that turned reminders off at the push service is forgotten.
+    gone.add(raviPhone.endpoint);
+    const dead = await ravi.post('/push/test');
+    assert.deepEqual([dead.status, dead.data.sent], [200, 0]);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE endpoint = ?').get(raviPhone.endpoint).n, 0);
+
+    // A phone handed to someone else moves to them; turning off removes it.
+    gone.clear();
+    assert.equal((await ravi.post('/push/subscribe', bossPhone)).status, 200);
+    assert.equal(f.db.prepare('SELECT user_id FROM push_subs WHERE endpoint = ?').get(bossPhone.endpoint).user_id, f.db.prepare("SELECT id FROM users WHERE name = 'Ravi Patil'").get().id);
+    assert.equal((await ravi.post('/push/unsubscribe', { endpoint: bossPhone.endpoint })).status, 200);
+    assert.equal((await ravi.post('/push/test')).status, 400);
+
+    // Deactivated people get nothing.
+    const pid = f.db.prepare("SELECT id FROM users WHERE name = 'Priya'").get().id;
+    assert.equal((await boss.patch(`/users/${pid}`, { active: false })).status, 200);
+    f.db.prepare('DELETE FROM reminders_sent').run();
+    await app.tick(at('09:30'));
+    assert.ok(!inbox.some((x) => x.url.endsWith('/priya')));
   } finally {
     f.close();
   }

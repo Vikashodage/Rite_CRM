@@ -292,6 +292,29 @@ const MIGRATIONS = [
     PRIMARY KEY (user_id, key)
   );
   `,
+
+  // v10: reminders on the phone. Each phone that turned them on, and which reminders were
+  // already sent, so a restart never sends one twice.
+  `
+  CREATE TABLE push_subs (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    endpoint   TEXT NOT NULL UNIQUE,
+    p256dh     TEXT NOT NULL,
+    auth       TEXT NOT NULL,
+    origin     TEXT,
+    created_at TEXT NOT NULL,
+    last_ok_at TEXT,
+    fails      INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX push_subs_user ON push_subs(user_id);
+  CREATE TABLE reminders_sent (
+    user_id INTEGER NOT NULL,
+    key     TEXT NOT NULL,
+    at      TEXT NOT NULL,
+    PRIMARY KEY (user_id, key)
+  );
+  `,
 ];
 
 function openDb(file) {

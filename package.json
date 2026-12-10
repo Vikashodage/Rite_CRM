@@ -17,5 +17,8 @@
     "better-sqlite3": "^13.2.0",
     "compression": "^1.8.2",
     "express": "^5.2.0"
+  },
+  "devDependencies": {
+    "http_ece": "^1.2.1"
   }
 }

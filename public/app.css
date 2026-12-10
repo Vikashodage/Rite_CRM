@@ -1276,3 +1276,5 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
   border-left: 4px solid var(--late); border-radius: 8px;
   background: var(--late-wash); color: #a50e0e; font-size: .92rem;
 }
+.push-box p { margin: 0 0 10px; max-width: 60ch; }
+.push-box .btn-row > .btn { flex: 0 1 auto; }

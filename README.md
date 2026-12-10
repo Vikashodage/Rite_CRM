@@ -59,6 +59,15 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - "Undo this import" takes the imported leads back out, except ones someone has already visited, called, edited or moved.
 - Imported leads don't count as new leads in Reports. Download a blank template from the Import page.
 
+**Reminders on the phone**
+- Each person turns them on once per phone: **Me → Reminders on this phone → Turn on reminders**, then Allow. "Send a test" checks it works.
+- At 9 am (`REMINDER_TIME`): "Today: 4 follow-ups, 1 overdue" with the first few shop names. Sent only if something is due. The admin gets the team's numbers per salesperson.
+- 15 minutes before a follow-up with a time: "Call at 4:30 pm: Sharma Sweets" with the note. Tapping it opens that lead. If the time is changed, the reminder follows the new time.
+- They arrive with the app closed. Nothing is sent twice, even if the server restarts. Deactivated people get none.
+- Android: Chrome. iPhone: only from the app added to the home screen, on iOS 16.4 or later; the Me page explains how. Needs the app on HTTPS.
+- Uses the phones' own push services (Google, Apple, Mozilla, Microsoft) with the open Web Push standard. No account, no fee, no SMS. Messages are encrypted for each phone, so the push service can't read them.
+- Logging out turns reminders off on that phone, so the next person to use it doesn't get yours.
+
 **Working without signal**
 - Once the app is opened on a phone with signal, it opens again without signal, with the last copy of each page that was opened: home, lists, the plan and lead pages. The leads due today, tomorrow and overdue are copied in the background each time the home page loads.
 - Without signal, new leads, visits and calls, stage moves and follow-up date changes are kept on the phone and sent in order when signal returns. A bar at the top says "No signal", how old the shown copy is, and how many saves are waiting. **Waiting to send** lists them; a lead's page lists the ones for that lead.
@@ -133,6 +142,8 @@ Everything is in one file (`rite-crm.db`).
 - Until one of those is set, the admin's home page says so. It also warns if sending fails or no backup has gone out in two days.
 - **Restore:** unzip the `.gz` (7-Zip on Windows), stop the app, put the file in place of `rite-crm.db`, start the app.
 
+**Reminder key.** Next to the database the app also keeps `push-keys.json`. Phones that turned reminders on are tied to it: copy it along with the database when moving servers, or everyone turns reminders on again (nothing else is lost).
+
 **PIN key.** Next to the database the app keeps `pin-key.secret`. PINs are stored mixed with this key, so a leaked backup can't be used to work out anyone's PIN; the downloaded backup doesn't include it. If you move to a new server without this file, everything keeps working except salespeople's PINs: reset each one from **Team**. To avoid that, copy `pin-key.secret` once and keep it somewhere other than your backups (a password manager).
 
 ## Preview page (no server)
@@ -145,7 +156,7 @@ Everything is in one file (`rite-crm.db`).
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, reminders (encryption checked against an independent implementation, 9 am summary, timed reminder, each sent once), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin
@@ -157,12 +168,13 @@ Code layout:
 - `src/reports.js`: the Reports page numbers
 - `src/sheet.js`, `src/sheet-core.js`: reading .xlsx and .csv files (no outside package)
 - `src/import.js`, `src/import-core.js`: Excel import; the `-core` files also run in the preview page
+- `src/push.js`: reminders on the phone (Web Push: VAPID signing and message encryption, no outside package)
 - `public/`: the web app (plain HTML, CSS and JavaScript, no build step)
 - `public/sw.js`: keeps the app and recently opened pages on the phone for use without signal
 
 ## Not in version 1
 
-- **Push reminders when the app is closed.** The reminder today is the home screen and the red badge when you open it. "Later today at 7 pm" shows on the home screen but does not ring. A 9 am WhatsApp or SMS summary per salesperson is the most reliable next step; it needs a paid messaging provider.
+- **WhatsApp or SMS reminders.** Phone reminders need each person to allow notifications, and iPhones need the home-screen app. A WhatsApp or SMS summary reaches everyone, but needs a paid messaging provider.
 - **Calling from a company number with call recording.** Calls go out from the salesperson's own phone. Company-number calling needs a cloud telephony provider and is billed per minute.
 - Photos (shop front, visiting card), map view, and monthly targets per salesperson.
 - Adding a visit to a lead that was itself added without signal, before it has been sent.
