@@ -23,6 +23,16 @@ const demoCss = `
 .demo-hint p { margin: 0 0 10px; color: var(--text); }
 .demo-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .demo-btns .btn { flex: 1 1 140px; margin-top: 0; }
+.demo-net {
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px 12px;
+  padding: 6px 12px; background: var(--desk); border-bottom: 1px solid var(--rule);
+  font-size: .9rem; color: var(--muted);
+}
+.demo-net.is-off { background: #fef7e0; color: var(--text); }
+.demo-net button {
+  font: inherit; font-weight: 600; color: var(--ink); background: none; border: 0;
+  padding: 6px 4px; min-height: 32px; cursor: pointer; text-decoration: underline;
+}
 `;
 
 const html = `<!DOCTYPE html>

@@ -148,6 +148,55 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     next();
   });
 
+  // ---------- saves that may arrive twice ----------
+  // The app sends a one-time key with each save. A phone that lost signal mid-save, or saved
+  // while offline, sends it again later; the same key gets the first answer back instead of
+  // a second visit or lead. Only successful answers are kept; failed ones can be retried.
+  const idem = {
+    get: db.prepare('SELECT status, body, created_at FROM idempotency WHERE user_id = ? AND key = ?'),
+    start: db.prepare('INSERT OR REPLACE INTO idempotency (user_id, key, created_at) VALUES (?, ?, ?)'),
+    done: db.prepare('UPDATE idempotency SET status = ?, body = ? WHERE user_id = ? AND key = ?'),
+    drop: db.prepare('DELETE FROM idempotency WHERE user_id = ? AND key = ? AND status IS NULL'),
+    prune: db.prepare('DELETE FROM idempotency WHERE created_at < ?'),
+    pruned: 0,
+  };
+  api.use((req, res, next) => {
+    const key = req.get('Idempotency-Key');
+    if (req.method !== 'POST' || !key || !req.user) return next();
+    if (!/^[A-Za-z0-9-]{8,64}$/.test(key)) return next(new HttpError(400, 'Invalid request key.'));
+    const uid = req.user.id;
+    if (Date.now() - idem.pruned > 3600e3) {
+      idem.pruned = Date.now();
+      idem.prune.run(new Date(Date.now() - 30 * 864e5).toISOString());
+    }
+    const row = idem.get.get(uid, key);
+    if (row && row.status != null) {
+      res.setHeader('Idempotent-Replay', 'true');
+      return res.status(row.status).type('application/json').send(row.body);
+    }
+    // A save still in progress (or one cut off by a restart more than 2 minutes ago, which is retried).
+    if (row && Date.now() - Date.parse(row.created_at) < 120e3) {
+      return next(new HttpError(409, 'This is still being saved. It will be sent again shortly.'));
+    }
+    idem.start.run(uid, key, U.nowIso());
+    const json = res.json.bind(res);
+    res.json = (data) => {
+      if (res.statusCode >= 200 && res.statusCode < 300) idem.done.run(res.statusCode, JSON.stringify(data), uid, key);
+      else idem.drop.run(uid, key);
+      return json(data);
+    };
+    res.on('close', () => idem.drop.run(uid, key));
+    next();
+  });
+
+  // The day a save was made on the phone. A visit saved offline yesterday and sent today
+  // counts as yesterday's, and its follow-up date is checked against yesterday. Up to 7 days back.
+  function savedOn(req) {
+    const t = U.today();
+    const s = req.get('X-Saved-On');
+    return U.isDate(s) && s <= t && s >= U.addDays(t, -7) ? s : t;
+  }
+
   // ---------- prepared statements ----------
   const q = {
     userByUsername: db.prepare('SELECT * FROM users WHERE username = ?'),
@@ -765,7 +814,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   });
 
   api.post('/leads', requireUser, (req, res) => {
-    const today = U.today();
+    const today = savedOn(req);
     const body = req.body || {};
     const lead = parseLead(body, { partial: false });
     requireOnePhone(lead);
@@ -870,7 +919,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   }
 
   api.post('/leads/:id/interactions', requireUser, (req, res) => {
-    const today = U.today();
+    const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
     const it = parseInteraction(req.body || {}, today);
     checkStage(it.status_after, it, lead);
@@ -884,7 +933,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   // Move a lead to another stage without logging a visit. A short note is required so the
   // history says why. Finished stages clear the follow-up; others keep it.
   api.post('/leads/:id/stage', requireUser, (req, res) => {
-    const today = U.today();
+    const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
     const body = req.body || {};
     const status = body.status;
@@ -921,7 +970,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
 
   // Move or clear the next follow-up without logging a visit. Kept in history as a note.
   api.post('/leads/:id/followup', requireUser, (req, res) => {
-    const today = U.today();
+    const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
     const fu = parseFollowup(req.body || {}, today);
     const reason = str(req.body?.reason, 300);

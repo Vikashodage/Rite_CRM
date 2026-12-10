@@ -59,6 +59,16 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - "Undo this import" takes the imported leads back out, except ones someone has already visited, called, edited or moved.
 - Imported leads don't count as new leads in Reports. Download a blank template from the Import page.
 
+**Working without signal**
+- Once the app is opened on a phone with signal, it opens again without signal, with the last copy of each page that was opened: home, lists, the plan and lead pages. The leads due today, tomorrow and overdue are copied in the background each time the home page loads.
+- Without signal, new leads, visits and calls, stage moves and follow-up date changes are kept on the phone and sent in order when signal returns. A bar at the top says "No signal", how old the shown copy is, and how many saves are waiting. **Waiting to send** lists them; a lead's page lists the ones for that lead.
+- Each save carries a one-time key, so a save that reached the server before the signal dropped is never added twice when it is sent again.
+- Each save also carries the day it was made, so a visit logged in a basement yesterday counts as yesterday's visit, and its follow-up date is checked against yesterday. Up to 7 days back.
+- If the server refuses a waiting save (for example, the admin moved the lead to that stage meanwhile), the bar turns red and says why. Fix it on the lead, then discard the waiting one.
+- Editing lead details, team changes and admin pages need signal.
+- Logging out deletes the copy on the phone. If saves are still waiting, the app asks first. Logging out without signal is refused, because the server can't end the login.
+- This needs the app on HTTPS (the Railway address is). It doesn't work in the preview page, which has a switch to pretend there's no signal instead.
+
 **Deleted leads and the activity log**
 - Deleting a lead (admin only) moves it to **Team → Deleted leads** with its whole visit history. Restore puts it back exactly as it was; "Delete for good" removes it.
 - **Team → Activity log** records what a lead's history doesn't: edits with the old and new value (a changed phone number shows both), stage moves, reassignments, deletes and restores, team changes (new people, PIN resets, deactivations), logins and locked accounts, and spreadsheet or backup downloads. Filter by person or kind. PINs and passwords are never recorded.
@@ -72,7 +82,7 @@ Works in any phone browser and can be added to the home screen like an app. One 
 **Small things that matter in the field**
 - Unsaved form text survives the app being closed or the phone locking.
 - Numbers typed as `098220 11111`, `+91 98220 11111` or `9822011111` are all recognised as the same number.
-- If there's no signal, saving fails with a clear message and nothing typed is lost.
+- If there's no signal, field saves wait on the phone (above); other saves fail with a clear message and nothing typed is lost.
 
 ## Run it on your computer
 
@@ -127,7 +137,7 @@ Everything is in one file (`rite-crm.db`).
 
 ## Preview page (no server)
 
-`node scripts/build-demo.js` writes `demo/rite-crm-preview.html`: the same app running on sample data inside the browser, for showing people before it's hosted. Nothing in it is saved. It is not for real use.
+`node scripts/build-demo.js` writes `demo/rite-crm-preview.html`: the same app running on sample data inside the browser, for showing people before it's hosted. Nothing in it is saved. It is not for real use. The strip at the top turns the signal off and on, to try saving without signal.
 
 ## Development
 
@@ -135,7 +145,7 @@ Everything is in one file (`rite-crm.db`).
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin
@@ -148,10 +158,11 @@ Code layout:
 - `src/sheet.js`, `src/sheet-core.js`: reading .xlsx and .csv files (no outside package)
 - `src/import.js`, `src/import-core.js`: Excel import; the `-core` files also run in the preview page
 - `public/`: the web app (plain HTML, CSS and JavaScript, no build step)
+- `public/sw.js`: keeps the app and recently opened pages on the phone for use without signal
 
 ## Not in version 1
 
 - **Push reminders when the app is closed.** The reminder today is the home screen and the red badge when you open it. "Later today at 7 pm" shows on the home screen but does not ring. A 9 am WhatsApp or SMS summary per salesperson is the most reliable next step; it needs a paid messaging provider.
 - **Calling from a company number with call recording.** Calls go out from the salesperson's own phone. Company-number calling needs a cloud telephony provider and is billed per minute.
-- **Offline entry.** Saving needs signal. Unsaved text is kept on the phone, but nothing is queued for later.
-- Photos (shop front, visiting card), Excel import of an existing list, map view, and monthly targets per salesperson.
+- Photos (shop front, visiting card), map view, and monthly targets per salesperson.
+- Adding a visit to a lead that was itself added without signal, before it has been sent.

@@ -1153,3 +1153,53 @@ test('import: an Excel sheet becomes leads; problems and duplicates are shown fi
     f.close();
   }
 });
+
+test('offline saves: sending the same save twice adds it once; the day it was saved on the phone is kept', async () => {
+  const f = await freshServer();
+  try {
+    await f.boss.post('/users', { name: 'Om Field', mobile: '9811100091', city: 'Pune', pin: '582914' });
+    const c = client(f.at);
+    await c.pinLogin('9811100091', '582914');
+    const t = U.today();
+    const yesterday = U.addDays(t, -1);
+    const key = 'k-' + Math.random().toString(36).slice(2, 12);
+    const body = { business_name: 'Offline Cafe', business_mobile: '9822000301', visit: { comment: 'Met in the basement', next_followup_date: yesterday } };
+    const headers = { 'Idempotency-Key': key, 'X-Saved-On': yesterday };
+    const a = await c.post('/leads', body, { headers });
+    assert.equal(a.status, 201, JSON.stringify(a.data));
+    // The phone never got the answer and sends it again.
+    const b = await c.post('/leads', body, { headers });
+    assert.equal(b.status, 201);
+    assert.equal(b.data.lead.id, a.data.lead.id);
+    const mine = (await c.get('/leads')).data.leads.filter((l) => l.business_name === 'Offline Cafe');
+    assert.equal(mine.length, 1);
+    // Saved yesterday: the lead, the visit and the follow-up check all use yesterday.
+    const lead = (await c.get(`/leads/${a.data.lead.id}`)).data;
+    assert.equal(lead.lead.created_date, yesterday);
+    assert.equal(lead.interactions[0].date, yesterday);
+    assert.equal(lead.lead.next_followup_date, yesterday);
+    // A visit logged offline on the same lead, sent twice.
+    const vkey = 'v-' + Math.random().toString(36).slice(2, 12);
+    const v1 = await c.post(`/leads/${a.data.lead.id}/interactions`, { kind: 'call', comment: 'Called back' }, { headers: { 'Idempotency-Key': vkey, 'X-Saved-On': yesterday } });
+    const v2 = await c.post(`/leads/${a.data.lead.id}/interactions`, { kind: 'call', comment: 'Called back' }, { headers: { 'Idempotency-Key': vkey, 'X-Saved-On': yesterday } });
+    assert.equal(v1.status, 201);
+    assert.equal(v2.status, 201);
+    assert.equal(v2.data.interactions.length, 2);
+    // A failed save isn't remembered, so it can be fixed and sent again with the same key.
+    const bad = await c.post('/leads', { business_name: 'No phone' }, { headers: { 'Idempotency-Key': 'retry-key-1' } });
+    assert.equal(bad.status, 400);
+    const good = await c.post('/leads', { business_name: 'No phone', business_mobile: '9822000302' }, { headers: { 'Idempotency-Key': 'retry-key-1' } });
+    assert.equal(good.status, 201);
+    // Keys belong to one person: someone else's key is just a new save.
+    const other = client(f.at);
+    await other.login('boss', 'boss-password-1');
+    assert.equal((await other.post('/leads', { ...body, business_name: 'Boss copy', business_mobile: '9822000303' }, { headers })).data.lead.business_name, 'Boss copy');
+    // "Saved on" more than 7 days ago, or in the future, is ignored.
+    const old = await c.post('/leads', { business_name: 'Old', business_mobile: '9822000304', visit: { comment: 'x', next_followup_date: yesterday } }, { headers: { 'X-Saved-On': U.addDays(t, -9) } });
+    assert.equal(old.status, 400);
+    assert.match(old.data.error, /in the past/);
+    assert.equal((await c.post('/leads', { business_name: 'Odd key', business_mobile: '9822000305' }, { headers: { 'Idempotency-Key': 'bad key!' } })).status, 400);
+  } finally {
+    f.close();
+  }
+});

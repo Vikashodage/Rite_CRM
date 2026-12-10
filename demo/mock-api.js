@@ -4,6 +4,8 @@
    access rules as src/app.js. Nothing here is used by the real server. */
 (() => {
   'use strict';
+  // Tells the app not to install its service worker (the preview has no server to cache from).
+  window.RITE_PREVIEW = true;
 
   // ---------- browser stand-ins for things a preview frame blocks ----------
   try {
@@ -39,6 +41,12 @@
   const CC = '91';
   const dfmt = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
   const today = () => dfmt.format(new Date());
+  // The day a save was made on the phone (X-Saved-On), up to 7 days back; same rule as the server.
+  let savedOn = null;
+  const day = () => {
+    const t = today();
+    return /^\d{4}-\d{2}-\d{2}$/.test(savedOn || '') && savedOn <= t && savedOn >= addDays(t, -7) ? savedOn : t;
+  };
   const addDays = (s, n) => {
     const [y, m, d] = s.split('-').map(Number);
     return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
@@ -568,7 +576,7 @@
 
   route('POST', /^\/leads$/, (q, b) => {
     const u = me();
-    const t = today();
+    const t = day();
     const data = parseLead(b, false);
     onePhone(data);
     const owner = u.role === 'admin' && b.owner_id ? activeUser(b.owner_id).id : u.id;
@@ -627,7 +635,7 @@
   route('POST', /^\/leads\/(\d+)\/interactions$/, (q, b, id) => {
     const u = me();
     const l = getLead(id);
-    const a = parseAct(b, today());
+    const a = parseAct(b, day());
     checkStage(a.status_after, a, l);
     if (a.status_after && a.status_after !== l.status) logStage(u, l, a.status_after);
     record(l, u.id, a);
@@ -649,7 +657,7 @@
     const done = DONE.includes(status);
     logStage(u, l, status);
     record(l, u.id, {
-      kind: 'note', date: today(), met_with: null, met_name: null, comment, status_after: status, ...extra,
+      kind: 'note', date: day(), met_with: null, met_name: null, comment, status_after: status, ...extra,
       next_followup_date: done ? null : l.next_followup_date, next_followup_time: done ? null : l.next_followup_time,
       next_followup_type: done ? null : l.next_followup_type, next_followup_note: done ? null : l.next_followup_note,
       latitude: null, longitude: null,
@@ -659,13 +667,13 @@
   route('POST', /^\/leads\/(\d+)\/followup$/, (q, b, id) => {
     const u = me();
     const l = getLead(id);
-    const fu = parseFu(b, today());
+    const fu = parseFu(b, day());
     const reason = str(b.reason, 300);
     const from = l.next_followup_date ? `from ${when(l.next_followup_date, l.next_followup_time)} ` : '';
     const comment = fu.next_followup_date
       ? `Follow-up moved ${from}to ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
       : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
-    record(l, u.id, { kind: 'note', date: today(), met_with: null, met_name: null, comment, status_after: null, ...fu, latitude: null, longitude: null });
+    record(l, u.id, { kind: 'note', date: day(), met_with: null, met_name: null, comment, status_after: null, ...fu, latitude: null, longitude: null });
     return { lead: out(l), interactions: history(l) };
   });
 
@@ -1085,7 +1093,17 @@
 
   // ---------- fetch interception ----------
   const realFetch = window.fetch ? window.fetch.bind(window) : null;
-  const reply = (status, data) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+  const reply = (status, data, extra = {}) =>
+    new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json', ...extra } });
+
+  // "No signal" switch: like the installed app's service worker, pages already opened are
+  // answered from the copy kept on this phone (marked with the time it was kept); saves fail,
+  // so the app keeps them in its outbox and sends them when the signal comes back.
+  let noSignal = false;
+  const keptCopy = new Map();
+  // Saves already answered, by one-time key, so a save sent twice is only added once (as on the server).
+  const answered = new Map();
+
   window.fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : input.url;
     if (!url.startsWith('/api/')) return realFetch(input, init);
@@ -1093,6 +1111,33 @@
     const u = new URL(url, 'https://demo.invalid');
     const path = u.pathname.slice(4);
     const method = (init.method || 'GET').toUpperCase();
+    const headers = init.headers || {};
+    if (noSignal) {
+      const kept = method === 'GET' && keptCopy.get(url);
+      if (kept) return new Response(kept.body, { status: 200, headers: { 'Content-Type': 'application/json', 'X-Rite-Saved-At': kept.at } });
+      throw new TypeError('Failed to fetch');
+    }
+    const res = await answer(u, path, method, init, headers);
+    if (method === 'GET' && res.status === 200) keptCopy.set(url, { body: await res.clone().text(), at: new Date().toISOString() });
+    if (res.status === 401 || path === '/logout') keptCopy.clear();
+    return res;
+  };
+
+  async function answer(u, path, method, init, headers) {
+    const key = method === 'POST' && db.me ? headers['Idempotency-Key'] : null;
+    const memo = key && `${db.me}:${key}`;
+    if (memo && answered.has(memo)) return reply(...answered.get(memo), { 'Idempotent-Replay': 'true' });
+    savedOn = headers['X-Saved-On'] || null;
+    try {
+      const res = await route1(u, path, method, init);
+      if (memo && res.status < 300) answered.set(memo, [res.status, await res.clone().json()]);
+      return res;
+    } finally {
+      savedOn = null;
+    }
+  }
+
+  async function route1(u, path, method, init) {
     let body = {};
     if (init.body instanceof Blob) body = { __file: init.body };
     else {
@@ -1110,7 +1155,26 @@
       }
     }
     return reply(404, { error: 'Not found.' });
+  }
+
+  const signalBar = document.createElement('div');
+  signalBar.className = 'demo-net';
+  const drawSignal = () => {
+    signalBar.classList.toggle('is-off', noSignal);
+    signalBar.innerHTML = noSignal
+      ? '<span>Preview: <strong>no signal</strong>. Saves wait on the phone.</span><button type="button">Turn signal on</button>'
+      : '<span>Preview: the phone has signal.</span><button type="button">Turn signal off</button>';
   };
+  signalBar.addEventListener('click', (e) => {
+    if (!e.target.closest('button')) return;
+    noSignal = !noSignal;
+    drawSignal();
+    window.dispatchEvent(new Event(noSignal ? 'offline' : 'online'));
+  });
+  drawSignal();
+  const placeBar = () => { if (document.body && !signalBar.isConnected) document.body.prepend(signalBar); };
+  if (document.body) placeBar();
+  else document.addEventListener('DOMContentLoaded', placeBar);
 
   // ---------- demo hints ----------
   const toast = (msg) => {

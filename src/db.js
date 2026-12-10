@@ -279,6 +279,19 @@ const MIGRATIONS = [
   ALTER TABLE leads ADD COLUMN import_id INTEGER;
   CREATE INDEX leads_import ON leads(import_id);
   `,
+
+  // v9: saves sent again after a dropped connection (or from a phone that was offline) are
+  // recognised by their key and answered with the first result, so nothing is saved twice.
+  `
+  CREATE TABLE idempotency (
+    user_id    INTEGER NOT NULL,
+    key        TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    status     INTEGER,
+    body       TEXT,
+    PRIMARY KEY (user_id, key)
+  );
+  `,
 ];
 
 function openDb(file) {

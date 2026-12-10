@@ -1123,6 +1123,7 @@ details.panel > .inner { padding: 0 16px 16px; }
   background: var(--due-wash); color: var(--text); text-decoration: none; line-height: 1.4;
 }
 .warn-bar .go { color: var(--ink); font-weight: 600; white-space: nowrap; }
+.warn-bar.is-failed { border-left-color: var(--late); background: var(--late-wash); }
 .setup-steps > p { margin-top: 0; }
 .setup-steps .panel { margin: 10px 0 0; }
 .setup-steps ol, .panel ol { margin: 0; padding-left: 20px; }
@@ -1255,3 +1256,23 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
   .map-list, .imp-rows { border: 1px solid var(--rule); border-radius: var(--radius); overflow: hidden; }
 }
 .imp-intro .error-box { margin: 10px 0 0; }
+
+/* ---------- no signal, and saves waiting to send ---------- */
+.netbar {
+  margin: 12px 16px 0; padding: 10px 14px;
+  border-left: 4px solid var(--ink); border-radius: 8px;
+  background: var(--ink-wash); color: var(--text); font-size: .95rem; line-height: 1.4;
+}
+.netbar.is-offline { border-left-color: var(--due-bar); background: var(--due-wash); }
+.netbar.is-failed { border-left-color: var(--late); background: var(--late-wash); }
+.netbar p { margin: 0; }
+.netbar p + p { margin-top: 4px; }
+.netbar a { color: var(--ink); font-weight: 600; white-space: nowrap; }
+.outbox .t-body { margin: 4px 0 0; overflow-wrap: anywhere; }
+.outbox .t-meta { color: var(--muted); font-size: .9rem; margin-top: 2px; }
+.outbox li.is-failed .c-head { color: #a50e0e; }
+.out-error {
+  margin-top: 8px; padding: 8px 10px;
+  border-left: 4px solid var(--late); border-radius: 8px;
+  background: var(--late-wash); color: #a50e0e; font-size: .92rem;
+}

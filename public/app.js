@@ -61,8 +61,11 @@
     }
   }
 
-  async function api(method, path, body) {
-    const opts = { method, headers: { 'X-Requested-With': 'rite-crm' }, credentials: 'same-origin' };
+  // One request to the server. Throws ApiError; status 0 means it never reached the server
+  // (no signal, or no answer within `timeout` ms). Answers that the service worker served from
+  // this phone's copy carry X-Rite-Saved-At.
+  async function send(method, path, body, { headers = {}, timeout } = {}) {
+    const opts = { method, headers: { 'X-Requested-With': 'rite-crm', ...headers }, credentials: 'same-origin' };
     if (body instanceof Blob) {
       // A file goes up as it is, with its name in a header.
       opts.headers['Content-Type'] = 'application/octet-stream';
@@ -72,14 +75,37 @@
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
+    let timer;
+    if (timeout && window.AbortController) {
+      const ac = new AbortController();
+      opts.signal = ac.signal;
+      timer = setTimeout(() => ac.abort(), timeout);
+    }
     let res;
     try {
       res = await fetch('/api' + path, opts);
     } catch {
-      throw new ApiError('No internet connection. Nothing was saved — try again when you have signal.', 0);
+      setOffline(true);
+      throw new ApiError('No signal.', 0);
+    } finally {
+      clearTimeout(timer);
     }
     let data = null;
     try { data = await res.json(); } catch { /* not JSON */ }
+    const savedAt = res.headers.get('X-Rite-Saved-At');
+    if (savedAt) {
+      setOffline(true);
+      if (!net.staleAt || savedAt < net.staleAt) net.staleAt = savedAt;
+      if (data && typeof data === 'object') Object.defineProperty(data, '__savedAt', { value: savedAt });
+    } else {
+      setOffline(false);
+      // Signal is back: send what is waiting.
+      if (!net.syncing && pendingCount()) setTimeout(syncOutbox, 0);
+    }
+    return { res, data };
+  }
+
+  function answer(path, res, data) {
     if (res.status === 401 && path !== '/login' && path !== '/me/password') {
       state.user = null;
       renderLogin();
@@ -89,10 +115,176 @@
     return data;
   }
 
+  /** opts.queue = { label, lead_id }: if there is no signal, keep the save on this phone and send it later. */
+  async function api(method, path, body, opts = {}) {
+    if (opts.queue) return saveOrQueue(method, path, body, opts.queue);
+    let r;
+    try {
+      r = await send(method, path, body);
+    } catch (err) {
+      throw new ApiError(
+        method === 'GET'
+          ? 'No signal, and this page has not been opened on this phone before. Try again when you have signal.'
+          : 'No signal. Nothing was saved. Try again when you have signal.',
+        0
+      );
+    }
+    return answer(path, r.res, r.data);
+  }
+
+  // ------------------------------------------------------------------
+  // Offline saving: the outbox
+  // ------------------------------------------------------------------
+  // New leads, visits and calls, stage moves and follow-up changes made without signal wait
+  // here (in this phone's storage, per person) and are sent in order when signal returns.
+  // Each carries a one-time key, so a save the server already got is never added twice, and
+  // the day it was made, so a visit logged offline yesterday counts as yesterday's.
+  const net = { offline: navigator.onLine === false, staleAt: null, syncing: false };
+
+  function newKey() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  }
+  const outboxKey = () => (state.user ? `rite.outbox.${state.user.id}` : null);
+  function outbox() {
+    const k = outboxKey();
+    if (!k) return [];
+    try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch { return []; }
+  }
+  function writeOutbox(list) {
+    const k = outboxKey();
+    if (list.length) localStorage.setItem(k, JSON.stringify(list));
+    else localStorage.removeItem(k);
+    renderNetbar();
+  }
+  const pendingCount = () => outbox().filter((i) => !i.failed).length;
+  const itemHeaders = (i) => ({ 'Idempotency-Key': i.key, 'X-Saved-On': i.saved_on });
+
+  async function saveOrQueue(method, path, body, info) {
+    const item = {
+      key: newKey(), method, path, body, saved_on: today(), at: new Date().toISOString(),
+      label: info.label, detail: (info.detail || '').slice(0, 140), lead_id: info.lead_id || null,
+      lead_name: info.lead_name || null, tries: 0,
+    };
+    // Saves wait behind earlier ones, so they reach the server in the order they were made.
+    if (!pendingCount()) {
+      try {
+        const r = await send(method, path, body, { headers: itemHeaders(item), timeout: 15000 });
+        // 502-504: the server is restarting or unreachable behind its proxy; keep the save.
+        if (![502, 503, 504].includes(r.res.status)) return answer(path, r.res, r.data);
+      } catch (err) {
+        if (err.status !== 0) throw err;
+      }
+    }
+    try {
+      writeOutbox([...outbox(), item]);
+    } catch {
+      throw new ApiError('No signal, and this phone has no room to keep the save. Nothing was saved.', 0);
+    }
+    if (!net.offline) setTimeout(syncOutbox, 0);
+    return { queued: true };
+  }
+
+  async function syncOutbox() {
+    if (net.syncing || !state.user || !pendingCount()) return;
+    net.syncing = true;
+    renderNetbar();
+    let sent = 0;
+    let failed = 0;
+    let loggedOut = false;
+    try {
+      for (const item of outbox().filter((i) => !i.failed)) {
+        // Discarded while an earlier one was sending.
+        if (!outbox().some((i) => i.key === item.key)) continue;
+        let r;
+        try {
+          r = await send(item.method, item.path, item.body, { headers: itemHeaders(item), timeout: 20000 });
+        } catch { break; } // still no signal
+        const s = r.res.status;
+        const update = (fn) => writeOutbox(outbox().map((i) => (i.key === item.key ? fn(i) : i)));
+        if (s === 401) { loggedOut = true; break; }
+        // Still being saved from an earlier try, too many requests, or the server is restarting.
+        if (s === 409 || s === 429 || s >= 502) break;
+        if (r.res.ok) {
+          writeOutbox(outbox().filter((i) => i.key !== item.key));
+          sent++;
+        } else if (s >= 500 && item.tries < 4) {
+          update((i) => ({ ...i, tries: i.tries + 1 }));
+          break;
+        } else {
+          update((i) => ({ ...i, failed: true, error: (r.data && r.data.error) || `The server said no (${s}).` }));
+          failed++;
+        }
+      }
+    } finally {
+      net.syncing = false;
+      renderNetbar();
+    }
+    if (loggedOut) {
+      state.user = null;
+      renderLogin();
+      return;
+    }
+    if (failed) toast(`${plural(failed, 'save')} could not be sent.${parseHash().path === '/outbox' ? '' : ' See why in the bar at the top.'}`);
+    else if (sent) toast(`Sent ${plural(sent, 'save')} made without signal.`);
+    // Show the result on the page, unless the person is typing into a form.
+    if ((sent || failed) && listPage()) refreshView();
+  }
+  const listPage = () => /^\/(leads(\/\d+)?|plan|outbox)?$/.test(parseHash().path);
+
+  function setOffline(off) {
+    if (net.offline === off) return;
+    net.offline = off;
+    renderNetbar();
+    // Signal is back and the page shows an old copy: load it fresh (after any waiting saves go).
+    if (!off && net.staleAt && listPage() && !pendingCount()) setTimeout(refreshView, 0);
+  }
+  window.addEventListener('online', () => { setOffline(false); syncOutbox(); });
+  window.addEventListener('offline', () => setOffline(true));
+  setInterval(() => { if (!net.offline) syncOutbox(); }, 30000);
+
+  const clock = (iso) => new Date(iso).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
+  const savedWhen = (iso) => {
+    const d = localDay(new Date(iso));
+    return d === localDay() ? clock(iso) : `${fmtShort(d)}, ${clock(iso)}`;
+  };
+  function netbarHtml() {
+    // The outbox page lists the saves itself.
+    const list = parseHash().path === '/outbox' ? [] : outbox();
+    const failed = list.filter((i) => i.failed).length;
+    const waiting = list.length - failed;
+    const lines = [];
+    if (net.offline || net.staleAt) {
+      lines.push(html`<p><strong>${net.offline ? 'No signal.' : 'Old copy.'}</strong> ${net.staleAt
+        ? `Showing what this phone saved at ${savedWhen(net.staleAt)}.`
+        : 'New visits, calls and leads are kept on this phone and sent when signal returns.'}</p>`);
+    }
+    if (waiting) {
+      lines.push(html`<p>${net.syncing ? `Sending ${plural(waiting, 'save')}…` : `${plural(waiting, 'save')} waiting to send.`} <a href="#/outbox">See ${waiting === 1 ? 'it' : 'them'}</a></p>`);
+    }
+    if (failed) lines.push(html`<p>${plural(failed, 'save')} could not be sent. <a href="#/outbox">See why</a></p>`);
+    return lines.length
+      ? html`<div id="netbar" class="netbar ${net.offline ? 'is-offline' : failed ? 'is-failed' : ''}" role="status">${lines}</div>`
+      : html`<div id="netbar" hidden></div>`;
+  }
+  function renderNetbar() {
+    const el = document.getElementById('netbar');
+    if (el) el.outerHTML = toHtml(netbarHtml());
+  }
+
   // ------------------------------------------------------------------
   // Formatting helpers
   // ------------------------------------------------------------------
-  const today = () => (state.config && state.config.today) || new Date().toISOString().slice(0, 10);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const localDay = (t = new Date()) => `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`;
+  // The server's date. If the app was opened from this phone's copy, or left open overnight,
+  // move it on by the days the phone's own calendar has moved since that date was loaded.
+  const today = () => {
+    if (!state.config) return localDay();
+    const moved = daysBetween(state.configDay || localDay(), localDay());
+    return moved > 0 ? addDays(state.config.today, moved) : state.config.today;
+  };
   function addDays(d, n) {
     const [y, m, dd] = d.split('-').map(Number);
     return new Date(Date.UTC(y, m - 1, dd + n)).toISOString().slice(0, 10);
@@ -310,7 +502,7 @@
           ${navLink('/plan', I.cal(), 'Plan', tab === 'plan')}
           ${isAdmin() ? navLink('/team', I.team(), 'Team', tab === 'team') : navLink('/me', I.user(), 'Me', tab === 'me')}
         </nav>
-        <main class="content" id="main">${body}</main>
+        <main class="content" id="main">${netbarHtml()}${body}</main>
       </div>`);
     on('[data-back]', 'click', (e) => goBack(e.currentTarget.dataset.back));
     window.scrollTo(0, 0);
@@ -692,12 +884,30 @@
   // ------------------------------------------------------------------
   // Dashboard
   // ------------------------------------------------------------------
+  // With signal, load the leads due soon in the background, so they open on this phone without it.
+  let keptAt = 0;
+  function keepForOffline(leads) {
+    let sw = null;
+    try { sw = navigator.serviceWorker; } catch { /* a sandboxed frame throws on reading it */ }
+    if (!sw || !sw.controller || Date.now() - keptAt < 20 * 60e3) return;
+    keptAt = Date.now();
+    const ids = [...new Set(leads.map((l) => l.id))].slice(0, 40);
+    const next = () => {
+      if (!ids.length || net.offline) return;
+      fetch(`/api/leads/${ids.shift()}`, { credentials: 'same-origin', headers: { 'X-Requested-With': 'rite-crm' } })
+        .catch(() => {})
+        .then(next);
+    };
+    for (let n = 0; n < 3; n++) next();
+  }
+
   async function viewDashboard() {
     const token = state.navToken;
     loading('Home', 'home');
     const d = await api('GET', '/dashboard?' + ownerQuery());
     if (token !== state.navToken) return;
     if (!ownerFilter()) setBadge(d.overdue.length + d.due_today.length);
+    if (!d.__savedAt) keepForOffline([...d.overdue, ...d.due_today, ...d.due_tomorrow]);
 
     const who = (() => {
       if (!isAdmin()) return 'you';
@@ -895,6 +1105,9 @@
     const data = await api('GET', `/leads/${id}`);
     const { lead: l, interactions } = data;
     if (token !== state.navToken) return;
+    const queued = outbox().filter((i) => i.lead_id === l.id);
+    const waiting = queued.filter((i) => !i.failed);
+    const refused = queued.filter((i) => i.failed);
 
     const contacts = [
       ['Owner', l.owner_name, l.owner_mobile],
@@ -961,6 +1174,8 @@
           <p class="where">${fullPlace(l)}</p>
           ${isAdmin() ? html`<p class="small muted">Handled by ${l.salesperson}</p>` : ''}
         </div>
+        ${waiting.length ? html`<a class="warn-bar" href="#/outbox">Waiting to send: ${waiting.map((i) => i.label).join(', ')}. ${waiting.length === 1 ? 'It shows' : 'They show'} here once sent. <span class="go">See</span></a>` : ''}
+        ${refused.length ? html`<a class="warn-bar is-failed" href="#/outbox">Not sent: ${refused.map((i) => i.label).join(', ')}. <span class="go">See why</span></a>` : ''}
         ${stageBox}
         <div class="next-box">${next}</div>
         <div id="reschedule-wrap"></div>
@@ -1016,8 +1231,10 @@
         const x = readStageExtras(d);
         if (x.quote_amount === l.quote_amount) delete x.quote_amount;
         try {
-          await api('POST', `/leads/${l.id}/stage`, { status: d.status, comment: d.comment, ...x });
-          toast(`Moved to ${LABEL.status[d.status]}`);
+          const r = await api('POST', `/leads/${l.id}/stage`, { status: d.status, comment: d.comment, ...x }, {
+            queue: { label: `Move to ${LABEL.status[d.status]}`, detail: d.comment, lead_id: l.id, lead_name: l.business_name },
+          });
+          toast(r.queued ? 'Saved on this phone. It will be sent when you have signal.' : `Moved to ${LABEL.status[d.status]}`);
           viewLead(params, id);
         } catch (err) { showError(form, err); }
       });
@@ -1041,8 +1258,14 @@
         const problem = followupProblem(d, l.status);
         if (problem) return showError(form, new Error(`Please add ${problem}.`));
         try {
-          await api('POST', `/leads/${l.id}/followup`, { ...readFollowup(d), reason: d.reason });
-          toast(d.fu_quick === 'none' ? 'Follow-up cancelled' : 'Follow-up date changed');
+          const fu = readFollowup(d);
+          const r = await api('POST', `/leads/${l.id}/followup`, { ...fu, reason: d.reason }, {
+            queue: {
+              label: fu.next_followup_date ? `Follow-up moved to ${fmtShort(fu.next_followup_date)}` : 'Follow-up cancelled',
+              detail: d.reason, lead_id: l.id, lead_name: l.business_name,
+            },
+          });
+          toast(r.queued ? 'Saved on this phone. It will be sent when you have signal.' : d.fu_quick === 'none' ? 'Follow-up cancelled' : 'Follow-up date changed');
           viewLead(params, id);
         } catch (err) { showError(form, err); }
       });
@@ -1282,8 +1505,13 @@
             ...readStageExtras(d),
             ...readFollowup(d),
           };
-          const r = await api('POST', '/leads', lead);
+          const r = await api('POST', '/leads', lead, { queue: { label: 'New lead', detail: d.comment, lead_name: lead.business_name } });
           clearDraft();
+          if (r.queued) {
+            toast('New lead saved on this phone. It will be sent when you have signal.');
+            go('/', { replace: true });
+            return;
+          }
           state.meta = await api('GET', '/meta');
           toast('Lead saved');
           go(`/leads/${r.lead.id}`, { replace: true });
@@ -1358,7 +1586,7 @@
       const btn = qs('button[type="submit"]', form);
       btn.disabled = true;
       try {
-        await api('POST', `/leads/${id}/interactions`, {
+        const r = await api('POST', `/leads/${id}/interactions`, {
           kind: d.kind,
           date: d.date,
           met_with: d.met_with || null,
@@ -1369,9 +1597,9 @@
           latitude: d.kind === 'visit' ? d.latitude || null : null,
           longitude: d.kind === 'visit' ? d.longitude || null : null,
           ...readFollowup(d),
-        });
+        }, { queue: { label: d.kind === 'call' ? 'Call' : 'Visit', detail: d.comment, lead_id: l.id, lead_name: l.business_name } });
         clearDraft();
-        toast(d.kind === 'call' ? 'Call saved' : 'Visit saved');
+        toast(r.queued ? `${d.kind === 'call' ? 'Call' : 'Visit'} saved on this phone. It will be sent when you have signal.` : d.kind === 'call' ? 'Call saved' : 'Visit saved');
         go(`/leads/${id}`, { replace: true });
       } catch (err) {
         showError(form, err);
@@ -1721,8 +1949,16 @@
     });
     on('#logout', 'click', async () => {
       const wasAdmin = isAdmin();
-      try { await api('POST', '/logout'); } catch { /* ignore */ }
+      const waiting = outbox().length;
+      if (waiting && !confirm(`${plural(waiting, 'save')} made without signal ${waiting === 1 ? 'has' : 'have'} not been sent yet. Logging out deletes ${waiting === 1 ? 'it' : 'them'} from this phone. Log out anyway?`)) return;
+      try {
+        await api('POST', '/logout');
+      } catch (err) {
+        // Without signal the server can't end the login, so the next person could still use it.
+        if (err.status === 0) return toast('No signal. Log out when you have signal.');
+      }
       state.user = null;
+      await forgetPhoneCopy();
       // Don't leave this person's half-typed entries on a shared phone.
       Object.keys(localStorage).filter((k) => k.startsWith('rite.')).forEach((k) => localStorage.removeItem(k));
       // The next person to log in starts on Home, not on this account page.
@@ -1812,6 +2048,54 @@
         if (!more.more) btn.remove();
         else btn.disabled = false;
       } catch (err) { toast(err.message); btn.disabled = false; }
+    });
+  }
+
+  // Saves made without signal (see the outbox, near the top).
+  function viewOutbox() {
+    const list = outbox();
+    const waiting = list.filter((i) => !i.failed).length;
+    shell({
+      title: 'Waiting to send',
+      tab: 'home',
+      back: '/',
+      body: list.length
+        ? html`
+          <p class="pad small muted">Saved on this phone without signal. They go to the server in this order as soon as there is signal, and show in the app from then on.</p>
+          <ul class="trash outbox">${list.map((i) => html`<li class="${i.failed ? 'is-failed' : ''}">
+              <div class="c-head">${i.label}${i.lead_name ? `: ${i.lead_name}` : ''}</div>
+              ${i.detail ? html`<div class="t-body">${i.detail}</div>` : ''}
+              <div class="t-meta">Saved ${savedWhen(i.at)}${i.failed ? '' : net.syncing ? ', sending' : ', waiting for signal'}</div>
+              ${i.failed ? html`<div class="out-error"><strong>Not sent:</strong> ${i.error} Fix it on the lead and save again, then discard this one.</div>` : ''}
+              <div class="btn-row">
+                ${i.failed ? html`<button class="btn small" type="button" data-retry="${i.key}">Try again</button>` : ''}
+                ${i.lead_id ? html`<a class="btn small secondary" href="#/leads/${i.lead_id}">Open lead</a>` : ''}
+                <button class="btn small danger" type="button" data-discard="${i.key}">Discard</button>
+              </div>
+            </li>`)}</ul>
+          ${waiting ? html`<div class="pad"><button class="btn" type="button" id="send-now" ${new Raw(net.syncing ? 'disabled' : '')}>Send now</button></div>` : ''}`
+        : html`<p class="empty">Nothing waiting. Everything saved on this phone has been sent. <a href="#/">Go to home</a></p>`,
+    });
+    on('#send-now', 'click', async (e) => {
+      e.currentTarget.disabled = true;
+      await syncOutbox();
+      if (parseHash().path === '/outbox') viewOutbox();
+      if (pendingCount()) toast('Still no signal. They will go as soon as there is.');
+    });
+    on('[data-retry]', 'click', async (e) => {
+      const key = e.currentTarget.dataset.retry;
+      writeOutbox(outbox().map((i) => (i.key === key ? { ...i, failed: false, error: null, tries: 0 } : i)));
+      await syncOutbox();
+      if (parseHash().path === '/outbox') viewOutbox();
+    });
+    on('[data-discard]', 'click', (e) => {
+      const key = e.currentTarget.dataset.discard;
+      const item = outbox().find((i) => i.key === key);
+      if (!item) return viewOutbox();
+      if (!confirm(`Discard "${item.label}${item.lead_name ? `: ${item.lead_name}` : ''}"? It will not be sent.`)) return;
+      writeOutbox(outbox().filter((i) => i.key !== key));
+      toast('Discarded');
+      viewOutbox();
     });
   }
 
@@ -2381,12 +2665,14 @@
     [/^\/backups$/, viewBackups, 'Backups', 'team'],
     [/^\/reports$/, viewReports, 'Reports', 'team'],
     [/^\/import$/, viewImport, 'Import leads', 'team'],
+    [/^\/outbox$/, viewOutbox, 'Waiting to send', 'home'],
   ];
 
   async function route() {
     if (!state.user) return;
     state.navToken++;
     state.navCount++;
+    net.staleAt = null;
     const { path, params } = parseHash();
     for (const [re, view, title, tab] of routes) {
       const m = path.match(re);
@@ -2400,24 +2686,37 @@
     }
     go('/', { replace: true });
   }
+  // Delete the data the service worker kept for offline use (on logout).
+  async function forgetPhoneCopy() {
+    net.staleAt = null;
+    try { if (window.caches) await caches.delete('rite-api'); } catch { /* none kept */ }
+  }
+
+  // Draw the current page again with fresh data (not a new step in history).
+  function refreshView() {
+    state.navCount--;
+    route();
+  }
 
   async function boot() {
     try {
       const me = await api('GET', '/me');
       state.user = me.user;
       state.config = me.config;
+      state.configDay = localDay(me.__savedAt ? new Date(me.__savedAt) : new Date());
       state.meta = await api('GET', '/meta');
     } catch (err) {
       if (err.status === 401 || !state.user) {
         if (err.status !== 401) {
           $app.className = 'boot';
-          $app.textContent = err.message;
+          $app.textContent = err.status === 0 ? 'No signal. Open the app again when you have signal to log in.' : err.message;
           return;
         }
         return; // renderLogin already shown by api()
       }
     }
     route();
+    syncOutbox();
   }
 
   window.addEventListener('hashchange', route);
@@ -2425,12 +2724,27 @@
   document.addEventListener('visibilitychange', async () => {
     if (document.visibilityState !== 'visible' || !state.user) return;
     try {
+      const before = today();
+      const stale = net.staleAt;
       const me = await api('GET', '/me');
-      const dayChanged = me.config.today !== state.config.today;
+      if (me.__savedAt) { // no signal: keep what is on screen
+        net.staleAt = stale;
+        renderNetbar();
+        return;
+      }
       state.config = me.config;
-      if (dayChanged || parseHash().path === '/') route();
+      state.configDay = localDay();
+      if (today() !== before || parseHash().path === '/') refreshView();
+      syncOutbox();
     } catch { /* offline: keep what is on screen */ }
   });
+
+  // Keep the app and recent data on the phone, so it opens and can save without signal.
+  // Needs HTTPS (or this computer); the preview page runs without it.
+  if ('serviceWorker' in navigator && !window.RITE_PREVIEW &&
+      (location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname))) {
+    window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+  }
 
   boot();
 })();
