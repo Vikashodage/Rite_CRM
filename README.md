@@ -43,6 +43,11 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - Logins last 30 days on each phone, so people rarely type their PIN. Changing a PIN or deactivating someone signs them out everywhere.
 - No SMS or OTP service is needed, so there is nothing to register and no cost per login.
 
+**Deleted leads and the activity log**
+- Deleting a lead (admin only) moves it to **Team → Deleted leads** with its whole visit history. Restore puts it back exactly as it was; "Delete for good" removes it.
+- **Team → Activity log** records what a lead's history doesn't: edits with the old and new value (a changed phone number shows both), stage moves, reassignments, deletes and restores, team changes (new people, PIN resets, deactivations), logins and locked accounts, and spreadsheet or backup downloads. Filter by person or kind. PINs and passwords are never recorded.
+- Each lead page shows the admin its own list of changes.
+
 **Access**
 - The admin creates accounts. Salespeople see only their own leads; the admin sees everyone's and can filter by person.
 - Admin can set or change a salesperson's city, reassign one lead or all of someone's leads, change a salesperson's mobile number, deactivate an account (signs them out at once), reset PINs and passwords, delete leads, export everything to CSV (opens in Excel), and download a full backup.
@@ -109,7 +114,7 @@ Everything is in one file (`rite-crm.db`). From **Team → My account**, the adm
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin

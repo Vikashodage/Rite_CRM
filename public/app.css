@@ -1091,3 +1091,27 @@ details.panel > .inner { padding: 0 16px 16px; }
 .pin-show { font-family: var(--stamp-font); font-size: 1.25rem; letter-spacing: .08em; }
 .ok-box .wa-send { margin-top: 10px; display: flex; width: max-content; }
 .tag.late { background: var(--late-wash); color: var(--late-text); }
+
+/* ---------- Admin tools: links, activity log, deleted leads ---------- */
+.hub { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 16px 4px; }
+.hub a {
+  display: inline-flex; align-items: center; min-height: 40px; padding: 6px 14px;
+  border: 1px solid var(--rule); border-radius: 999px; background: var(--paper);
+  color: var(--ink); text-decoration: none; font-weight: 500;
+}
+.hub a:hover { background: var(--pick); border-color: transparent; }
+.filters { display: grid; gap: 10px; }
+.filters select { max-width: 320px; }
+
+.changes, .trash { list-style: none; margin: 0; padding: 0 16px; }
+.changes > li, .trash > li { padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.changes > li:last-child, .trash > li:last-child { border-bottom: 0; }
+.changes .change-date {
+  padding: 14px 0 4px; border-bottom: 0; font-weight: 700; color: var(--muted);
+}
+.c-head { font-weight: 600; overflow-wrap: anywhere; }
+.c-diff { list-style: none; margin: 6px 0 0; padding: 6px 10px; background: var(--desk); border-radius: 8px; font-size: .92rem; }
+.c-diff li { padding: 2px 0; overflow-wrap: anywhere; }
+.c-diff s { color: var(--muted); }
+.trash .btn-row { margin-top: 8px; }
+.trash .btn-row > .btn { flex: 0 1 auto; }

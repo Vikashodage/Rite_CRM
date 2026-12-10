@@ -491,9 +491,74 @@ test('CSV export works for admin and neutralises formulas', async () => {
 });
 
 test('admin can delete a lead', async () => {
+  const visitsBefore = (await admin.get(`/leads/${priyaLead.id}`)).data.interactions.length;
   const r = await admin.del(`/leads/${priyaLead.id}`);
   assert.equal(r.status, 200);
   assert.equal((await admin.get(`/leads/${priyaLead.id}`)).status, 404);
+  assert.equal((await ravi.del(`/leads/${priyaLead.id}`)).status, 403, 'salespeople cannot delete');
+  // It waits in the deleted list with its history, and comes back whole with the same id.
+  assert.equal((await ravi.get('/trash')).status, 403);
+  const trash = (await admin.get('/trash')).data.leads;
+  const t = trash.find((x) => x.lead_id === priyaLead.id);
+  assert.ok(t, 'in the deleted list');
+  assert.equal(t.deleted_by_name, 'Admin');
+  // A new lead never takes a deleted lead's id.
+  const fresh = await ravi.post('/leads', { business_name: 'Id Check Stores', business_mobile: '9822099999' });
+  assert.ok(fresh.data.lead.id > priyaLead.id);
+  const back = await admin.post(`/trash/${priyaLead.id}/restore`);
+  assert.equal(back.status, 200, JSON.stringify(back.data));
+  assert.equal(back.data.lead.id, priyaLead.id);
+  const restored = await ravi.get(`/leads/${priyaLead.id}`);
+  assert.equal(restored.status, 200, 'the owner sees it again');
+  assert.equal(restored.data.interactions.length, visitsBefore);
+  assert.equal((await admin.get('/trash')).data.leads.some((x) => x.lead_id === priyaLead.id), false);
+  // Delete again, then for good.
+  await admin.del(`/leads/${priyaLead.id}`);
+  assert.equal((await admin.del(`/trash/${priyaLead.id}`)).status, 200);
+  assert.equal((await admin.post(`/trash/${priyaLead.id}/restore`)).status, 404);
+  const log = (await admin.get(`/audit?lead=${priyaLead.id}`)).data.entries.map((e) => e.action);
+  assert.deepEqual(log.slice(0, 4), ['lead.purge', 'lead.delete', 'lead.restore', 'lead.delete']);
+  await admin.del(`/leads/${fresh.data.lead.id}`);
+});
+
+test('activity log: edits keep old and new values; stage moves, team changes and logins are recorded', async () => {
+  await admin.patch(`/users/${priyaId}`, { active: true });
+  const lead = (await ravi.post('/leads', { business_name: 'Audit Mart', owner_mobile: '9822044444', area: 'Powai' })).data.lead;
+  await ravi.patch(`/leads/${lead.id}`, { owner_mobile: '9822055555', area: 'Andheri', business_name: 'Audit Mart' });
+  await ravi.post(`/leads/${lead.id}/stage`, { status: 'interested', comment: 'Liked the demo' });
+  // The salesperson doesn't see the change log; the admin does, on the lead page.
+  assert.equal((await ravi.get(`/leads/${lead.id}`)).data.changes, undefined);
+  const changes = (await admin.get(`/leads/${lead.id}`)).data.changes;
+  const edit = changes.find((c) => c.action === 'lead.edit');
+  assert.equal(edit.summary, 'Changed area and owner mobile on Audit Mart');
+  assert.deepEqual(edit.details.owner_mobile, ['9822044444', '9822055555']);
+  assert.deepEqual(edit.details.area, ['Powai', 'Andheri']);
+  assert.equal(edit.details.business_name, undefined, 'unchanged fields are left out');
+  assert.equal(edit.user_name, 'Ravi Patil');
+  assert.ok(changes.some((c) => c.action === 'lead.stage' && c.summary === 'Moved Audit Mart from Visited to Interested'));
+  assert.ok(changes.some((c) => c.action === 'lead.add' && c.summary === 'Added Audit Mart'));
+  await admin.patch(`/leads/${lead.id}`, { owner_id: priyaId });
+  const moved = (await admin.get(`/audit?lead=${lead.id}`)).data.entries[0];
+  assert.equal(moved.summary, 'Moved Audit Mart from Ravi Patil to Priya');
+  // Team page changes say what happened, never the PIN itself.
+  await admin.patch(`/users/${priyaId}`, { city: 'Nashik', pin: '402917' });
+  await admin.patch(`/users/${priyaId}`, { city: 'Pune' });
+  const team = (await admin.get(`/audit?kind=team&user=${priyaId}`)).data.entries;
+  assert.match(team[1].summary, /^Changed Priya's city to Nashik; reset Priya's PIN$/);
+  assert.ok(!JSON.stringify(team).includes('402917'));
+  await priya.pinLogin('9123456780', '402917');
+  const logins = (await admin.get('/audit?kind=logins')).data.entries;
+  assert.ok(logins.some((e) => e.summary === 'Logged in' && e.user_name === 'Priya'));
+  assert.ok(logins.some((e) => /login locked for 15 minutes after 5 wrong PINs/.test(e.summary)));
+  // Paging, and salespeople can't read it.
+  const page = await admin.get('/audit?limit=2');
+  assert.equal(page.data.entries.length, 2);
+  assert.equal(page.data.more, true);
+  const next = await admin.get(`/audit?limit=2&before=${page.data.entries[1].id}`);
+  assert.ok(next.data.entries[0].id < page.data.entries[1].id);
+  assert.equal((await ravi.get('/audit')).status, 403);
+  await admin.get('/export/leads.csv');
+  assert.match((await admin.get('/audit?kind=downloads')).data.entries[0].summary, /^Downloaded \d+ leads as a spreadsheet$/);
 });
 
 test('changing PIN signs out other sessions', async () => {

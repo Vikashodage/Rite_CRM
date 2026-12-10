@@ -22,6 +22,7 @@ const {
   checkPin,
 } = require('./auth');
 const compression = require('compression');
+const { createAudit, registerHistory, NEXT_LEAD_ID } = require('./history');
 const U = require('./util');
 const { HttpError, str } = U;
 
@@ -159,6 +160,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
         @status_from, @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note,
         @quote_amount, @lost_reason, @latitude, @longitude, @created_at)`),
   };
+
+  const audit = createAudit(db);
+  const history = registerHistory(api, { db, q, audit });
 
   // ---------- access scope ----------
   // Salespeople only ever see their own leads. The admin sees everyone's,
@@ -463,6 +467,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       if (cur.pin_locked_until && cur.pin_locked_until > U.nowIso()) return lockedError(cur.pin_locked_until);
       const until = new Date(Date.now() + pinLockMinutes(cur.pin_locks) * 60000).toISOString();
       db.prepare('UPDATE users SET pin_fails = 0, pin_locks = pin_locks + 1, pin_locked_until = ? WHERE id = ?').run(until, user.id);
+      const mins = pinLockMinutes(cur.pin_locks);
+      audit(null, 'login.locked', `${user.name}'s login locked for ${mins < 90 ? mins + ' minutes' : mins / 60 + ' hours'} after ${PIN_TRIES} wrong PINs`, { subject: user.id });
       return lockedError(until);
     };
     if (tries > PIN_TRIES) throw lock();
@@ -498,6 +504,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (!(await tryPin(user, pin))) throw new HttpError(401, 'Wrong mobile number or PIN.');
     limiter.clear(req, `pin:${key}`);
     auth.startSession(req, res, user.id);
+    audit(user.id, 'login', 'Logged in', { subject: user.id });
     res.json({ user: publicUser(q.userById.get(user.id)) });
   }
 
@@ -519,6 +526,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       throw new HttpError(403, 'Salespeople log in with their mobile number and PIN. Ask your admin for your PIN.');
     }
     auth.startSession(req, res, user.id);
+    audit(user.id, 'login', 'Logged in', { subject: user.id });
     res.json({ user: publicUser(user) });
   });
 
@@ -546,6 +554,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     limiter.clear(req, `me:${user.id}`);
     checkPasswordStrength(next);
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(next), user.id);
+    audit(user.id, 'user.password', 'Changed their password', { subject: user.id });
     // Sign out other devices.
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
     auth.startSession(req, res, user.id);
@@ -566,6 +575,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       await hashPin(next, pinKey),
       user.id
     );
+    audit(user.id, 'user.pin', 'Changed their PIN', { subject: user.id });
     // Sign out other devices.
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
     auth.startSession(req, res, user.id);
@@ -767,11 +777,11 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       const now = U.nowIso();
       const info = db
         .prepare(
-          `INSERT INTO leads (owner_id, business_name, business_type, outlets, status, city, area,
+          `INSERT INTO leads (id, owner_id, business_name, business_type, outlets, status, city, area,
             sub_area, address, latitude, longitude, owner_name, owner_mobile, manager_name,
             manager_mobile, staff_name, staff_mobile, business_mobile, quote_amount, lost_reason,
             stage_since, created_by, created_date, created_at, updated_at)
-           VALUES (@owner_id, @business_name, @business_type, @outlets, @status, @city, @area,
+           VALUES (${NEXT_LEAD_ID}, @owner_id, @business_name, @business_type, @outlets, @status, @city, @area,
             @sub_area, @address, @latitude, @longitude, @owner_name, @owner_mobile, @manager_name,
             @manager_mobile, @staff_name, @staff_mobile, @business_mobile, @quote_amount, @lost_reason,
             @created_date, @created_by, @created_date, @now, @now)`
@@ -779,6 +789,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
         .run({ ...lead, owner_id: ownerId, created_by: req.user.id, created_date: today, now });
       const newLead = q.leadById.get(info.lastInsertRowid);
       if (visit) recordInteraction(newLead, req.user.id, visit);
+      const forWhom = ownerId !== req.user.id ? ` for ${newLead.salesperson}` : '';
+      audit(req.user.id, 'lead.add', `Added ${newLead.business_name}${forWhom}`, { lead: newLead.id });
       return newLead.id;
     })();
     res.status(201).json({ lead: q.leadById.get(id) });
@@ -786,7 +798,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
 
   api.get('/leads/:id', requireUser, (req, res) => {
     const lead = getLeadOr404(req, req.params.id);
-    res.json({ lead, interactions: q.interactions.all(lead.id), today: U.today() });
+    const out = { lead, interactions: q.interactions.all(lead.id), today: U.today() };
+    if (req.user.role === 'admin') out.changes = history.leadChanges(lead.id);
+    res.json(out);
   });
 
   api.patch('/leads/:id', requireUser, (req, res) => {
@@ -810,26 +824,52 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (status !== 'not_interested' && (lead.lost_reason || changes.lost_reason)) changes.lost_reason = null;
     requireOnePhone({ ...lead, ...changes });
     const keys = Object.keys(changes);
+    const { owner_id: newOwner, ...rest } = audit.diff(lead, changes);
     if (keys.length) {
-      db.prepare(
-        `UPDATE leads SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @updated_at WHERE id = @id`
-      ).run({ ...changes, updated_at: U.nowIso(), id: lead.id });
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE leads SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @updated_at WHERE id = @id`
+        ).run({ ...changes, updated_at: U.nowIso(), id: lead.id });
+        const name = changes.business_name || lead.business_name;
+        if (Object.keys(rest).length) {
+          audit(req.user.id, 'lead.edit', `Changed ${audit.fieldWords(rest)} on ${name}`, { lead: lead.id, details: rest });
+        }
+        if (newOwner) {
+          const to = q.userById.get(changes.owner_id).name;
+          audit(req.user.id, 'lead.reassign', `Moved ${name} from ${lead.salesperson} to ${to}`, {
+            lead: lead.id,
+            details: { salesperson: [lead.salesperson, to] },
+          });
+        }
+      })();
     }
     res.json({ lead: q.leadById.get(lead.id) });
   });
 
+  // Deleting keeps the lead and its history in the deleted list, so the admin can restore it.
   api.delete('/leads/:id', requireAdmin, (req, res) => {
     const lead = getLeadOr404(req, req.params.id);
-    db.prepare('DELETE FROM leads WHERE id = ?').run(lead.id);
+    history.trashLead(lead, req.user);
     res.json({ ok: true });
   });
+
+  function auditStage(req, lead, status) {
+    if (!status || status === lead.status) return;
+    audit(req.user.id, 'lead.stage', `Moved ${lead.business_name} from ${STATUS_LABELS[lead.status]} to ${STATUS_LABELS[status]}`, {
+      lead: lead.id,
+      details: { stage: [STATUS_LABELS[lead.status], STATUS_LABELS[status]] },
+    });
+  }
 
   api.post('/leads/:id/interactions', requireUser, (req, res) => {
     const today = U.today();
     const lead = getLeadOr404(req, req.params.id);
     const it = parseInteraction(req.body || {}, today);
     checkStage(it.status_after, it, lead);
-    db.transaction(() => recordInteraction(lead, req.user.id, it))();
+    db.transaction(() => {
+      recordInteraction(lead, req.user.id, it);
+      auditStage(req, lead, it.status_after);
+    })();
     res.status(201).json({ lead: q.leadById.get(lead.id), interactions: q.interactions.all(lead.id) });
   });
 
@@ -850,7 +890,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     };
     checkStage(status, extra, lead);
     const done = DONE_STATUSES.includes(status);
-    db.transaction(() =>
+    db.transaction(() => {
+      auditStage(req, lead, status);
       recordInteraction(lead, req.user.id, {
         kind: 'note',
         date: today,
@@ -865,8 +906,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
         next_followup_note: done ? null : lead.next_followup_note,
         latitude: null,
         longitude: null,
-      })
-    )();
+      });
+    })();
     res.json({ lead: q.leadById.get(lead.id), interactions: q.interactions.all(lead.id) });
   });
 
@@ -1093,6 +1134,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
          VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
       )
       .run(name, username, mobile, city, passwordHash, pinHash, role, U.nowIso());
+    audit(req.user.id, 'user.add', `Added ${name} (${role === 'admin' ? 'admin' : `salesperson, ${city}`})`, {
+      subject: Number(info.lastInsertRowid),
+    });
     res.status(201).json({ user: publicUser(q.userById.get(info.lastInsertRowid)) });
   });
 
@@ -1155,6 +1199,21 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
         ...changes,
         id: user.id,
       });
+      // Say what happened in words; PINs and passwords themselves are never logged.
+      const said = [];
+      const d = audit.diff(user, { name: changes.name, mobile: changes.mobile, city: changes.city, role: changes.role, active: changes.active });
+      for (const k of Object.keys(d)) if (changes[k] === undefined) delete d[k];
+      if (d.role) said.push(changes.role === 'admin' ? `made ${user.name} an admin` : `made ${user.name} a salesperson`);
+      if (d.active) said.push(changes.active ? `reactivated ${user.name}` : `deactivated ${user.name}`);
+      if (d.name) said.push(`renamed ${user.name} to ${changes.name}`);
+      if (d.mobile) said.push(`changed ${user.name}'s mobile`);
+      if (d.city) said.push(`changed ${user.name}'s city to ${changes.city || 'none'}`);
+      if (changes.pin_hash && !d.role) said.push(`reset ${user.name}'s PIN`);
+      if (changes.password_hash && changes.password_hash !== NO_PASSWORD && !d.role) said.push(`reset ${user.name}'s password`);
+      if (said.length) {
+        const text = said.join('; ');
+        audit(req.user.id, 'user.edit', text[0].toUpperCase() + text.slice(1), { subject: user.id, details: d });
+      }
     }
     // Deactivating or resetting a password or PIN signs that person out everywhere.
     if (!isSelf && (changes.active === 0 || changes.password_hash || changes.pin_hash)) {
@@ -1169,10 +1228,18 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (!from) throw new HttpError(404, 'User not found.');
     const to = activeUserOr400(req.body?.to_user_id);
     if (to.id === from.id) throw new HttpError(400, 'Pick a different person.');
-    const info = db
-      .prepare('UPDATE leads SET owner_id = ?, updated_at = ? WHERE owner_id = ?')
-      .run(to.id, U.nowIso(), from.id);
-    res.json({ moved: info.changes });
+    const moved = db.transaction(() => {
+      const info = db
+        .prepare('UPDATE leads SET owner_id = ?, updated_at = ? WHERE owner_id = ?')
+        .run(to.id, U.nowIso(), from.id);
+      if (info.changes) {
+        audit(req.user.id, 'lead.reassign_all', `Moved ${info.changes} lead${info.changes === 1 ? '' : 's'} from ${from.name} to ${to.name}`, {
+          subject: from.id,
+        });
+      }
+      return info.changes;
+    })();
+    res.json({ moved });
   });
 
   // =========================================================
@@ -1227,6 +1294,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     };
     const lines = [cols.map((c) => c[1]).join(',')];
     for (const r of rows) lines.push(cols.map((c) => cell(r[c[0]])).join(','));
+    audit(req.user.id, 'export.csv', `Downloaded ${rows.length} lead${rows.length === 1 ? '' : 's'} as a spreadsheet`);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="rite-crm-leads-${U.today()}.csv"`);
     res.send('﻿' + lines.join('\r\n'));
@@ -1235,6 +1303,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   api.get('/backup', requireAdmin, async (req, res) => {
     const tmp = path.join(os.tmpdir(), `rite-crm-backup-${Date.now()}.db`);
     await db.backup(tmp);
+    audit(req.user.id, 'backup.download', 'Downloaded a full backup');
     res.download(tmp, `rite-crm-backup-${U.today()}.db`, () => fs.unlink(tmp, () => {}));
   });
 

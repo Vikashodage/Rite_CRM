@@ -227,6 +227,42 @@ const MIGRATIONS = [
   `
   ALTER TABLE users ADD COLUMN pin_locks INTEGER NOT NULL DEFAULT 0;
   `,
+
+  // v7: who changed what (activity log), deleted leads kept for restore, and app settings.
+  `
+  CREATE TABLE audit_log (
+    id              INTEGER PRIMARY KEY,
+    at              TEXT NOT NULL,
+    date            TEXT NOT NULL,
+    user_id         INTEGER REFERENCES users(id),
+    action          TEXT NOT NULL,
+    lead_id         INTEGER,
+    subject_user_id INTEGER REFERENCES users(id),
+    summary         TEXT NOT NULL,
+    details         TEXT
+  );
+  CREATE INDEX audit_at ON audit_log(at);
+  CREATE INDEX audit_lead ON audit_log(lead_id);
+  CREATE INDEX audit_user ON audit_log(user_id, at);
+
+  -- A deleted lead and its history, stored whole so the admin can put it back.
+  CREATE TABLE lead_trash (
+    lead_id           INTEGER PRIMARY KEY,
+    owner_id          INTEGER,
+    business_name     TEXT NOT NULL,
+    city              TEXT,
+    area              TEXT,
+    deleted_at        TEXT NOT NULL,
+    deleted_by        INTEGER,
+    lead_json         TEXT NOT NULL,
+    interactions_json TEXT NOT NULL
+  );
+
+  CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+  );
+  `,
 ];
 
 function openDb(file) {

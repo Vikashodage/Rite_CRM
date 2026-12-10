@@ -112,6 +112,10 @@
     if (n < 0) return `${-n} days late`;
     return `in ${n} days`;
   }
+  function agoDay(d) {
+    const n = daysBetween(d, today());
+    return n <= 0 ? 'today' : n === 1 ? 'yesterday' : `${n} days ago`;
+  }
   function dayLabel(d) {
     const n = daysBetween(today(), d);
     if (n === 0) return `Today, ${fmtShort(d)}`;
@@ -882,7 +886,8 @@
   async function viewLead(params, id) {
     const token = state.navToken;
     loading('Lead', 'leads');
-    const { lead: l, interactions } = await api('GET', `/leads/${id}`);
+    const data = await api('GET', `/leads/${id}`);
+    const { lead: l, interactions } = data;
     if (token !== state.navToken) return;
 
     const contacts = [
@@ -934,7 +939,7 @@
             <button class="btn secondary" type="submit">Assign</button></div>
           </form>
           <div class="field"><button class="btn danger" type="button" id="delete-lead">Delete this lead</button>
-          <span class="hint">Deletes the lead and its full visit history. This can't be undone.</span></div>
+          <span class="hint">It moves to Team → Deleted leads with its visit history, and you can restore it from there.</span></div>
         </div></details>`
       : '';
 
@@ -966,10 +971,11 @@
         <dl class="kv">
           ${l.address ? html`<div><dt>Shop / building</dt><dd>${l.address}</dd></div>` : ''}
           <div><dt>Added</dt><dd>${fmtShort(l.created_date)}</dd></div>
-          ${l.last_contact_date ? html`<div><dt>Last contact</dt><dd>${fmtShort(l.last_contact_date)} (${relDay(l.last_contact_date)})</dd></div>` : ''}
+          ${l.last_contact_date ? html`<div><dt>Last contact</dt><dd>${fmtShort(l.last_contact_date)} (${agoDay(l.last_contact_date)})</dd></div>` : ''}
         </dl>
         <h2 class="section-head"><span>History</span><span class="count">${interactions.length}</span></h2>
         ${timeline}
+        ${data.changes && data.changes.length ? html`<details class="panel"><summary>Changes to this lead (${data.changes.length})</summary><div class="inner">${changeList(data.changes, { lead: false })}</div></details>` : ''}
         ${adminPanel}`,
     });
 
@@ -1045,10 +1051,10 @@
       } catch (err) { toast(err.message); }
     });
     on('#delete-lead', 'click', async () => {
-      if (!confirm(`Delete "${l.business_name}" and all its history? This can't be undone.`)) return;
+      if (!confirm(`Delete "${l.business_name}"? You can restore it from Team → Deleted leads.`)) return;
       try {
         await api('DELETE', `/leads/${l.id}`);
-        toast('Lead deleted');
+        toast('Deleted. Restore it from Team → Deleted leads.');
         go('/leads', { replace: true });
       } catch (err) { toast(err.message); }
     });
@@ -1460,6 +1466,10 @@
       action: html`<a class="topbar-action" href="#/me">My account</a>`,
       body: html`
         ${notice ? html`<div class="ok-box pad" role="status">${notice}</div>` : ''}
+        <nav class="hub" aria-label="Admin tools">
+          <a href="#/activity">Activity log</a>
+          <a href="#/deleted">Deleted leads</a>
+        </nav>
         <details class="panel" ${new Raw(users.length <= 1 ? 'open' : '')}><summary>Add a salesperson</summary><div class="inner">
           <form id="add-user" novalidate>
             ${field('Full name', html`<input class="input" name="name" required maxlength="100" autocomplete="off">`, { required: true })}
@@ -1713,6 +1723,129 @@
   }
 
   // ------------------------------------------------------------------
+  // Activity log and deleted leads (admin)
+  // ------------------------------------------------------------------
+  const CHANGE_LABELS = {
+    business_name: 'Business name', business_type: 'Business type', outlets: 'Outlets', city: 'City', area: 'Area',
+    sub_area: 'Sub-area', address: 'Shop no. / building', latitude: 'Latitude', longitude: 'Longitude',
+    owner_name: 'Owner name', owner_mobile: 'Owner mobile', manager_name: 'Manager name', manager_mobile: 'Manager mobile',
+    staff_name: 'Staff name', staff_mobile: 'Staff mobile', business_mobile: 'Business number',
+    quote_amount: 'Quotation amount', lost_reason: 'Not-interested reason', salesperson: 'Salesperson', stage: 'Stage',
+    visits: 'Visits and calls', name: 'Name', mobile: 'Mobile', role: 'Access', active: 'Active',
+  };
+  const fmtClock = (iso) =>
+    new Date(iso).toLocaleTimeString('en-IN', { timeZone: (state.config && state.config.timezone) || 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' });
+  function changeValue(k, v) {
+    if (v === null || v === undefined || v === '') return '(empty)';
+    if (/_mobile$|^mobile$/.test(k)) return fmtPhone(v);
+    if (k === 'quote_amount') return rupees(v);
+    if (k === 'active') return v ? 'yes' : 'no';
+    if (k === 'role') return v === 'admin' ? 'Admin' : 'Salesperson';
+    return String(v);
+  }
+  function changeList(entries, { lead = true, dates = false } = {}) {
+    let lastDate = '';
+    return html`<ol class="changes">${entries.map((e) => {
+      const head = dates && e.date !== lastDate ? html`<li class="change-date">${dayLabel(e.date)}</li>` : '';
+      lastDate = e.date;
+      const details = e.details && e.action !== 'lead.delete' ? Object.entries(e.details) : [];
+      return html`${head}<li>
+        <div class="c-head">${e.summary}</div>
+        <div class="t-meta">${dates ? fmtClock(e.at) : `${fmtShort(e.date)}, ${fmtClock(e.at)}`}${e.user_name ? `, by ${e.user_name}` : ''}${
+          lead && e.lead_id ? html` · ${e.lead_exists ? html`<a href="#/leads/${e.lead_id}">Open lead</a>` : e.lead_deleted ? html`<a href="#/deleted">In deleted leads</a>` : ''}` : ''}</div>
+        ${details.length ? html`<ul class="c-diff">${details.map(([k, [a, b]]) => html`<li><span class="muted">${CHANGE_LABELS[k] || k}:</span> <s>${changeValue(k, a)}</s> → ${changeValue(k, b)}</li>`)}</ul>` : ''}
+      </li>`;
+    })}</ol>`;
+  }
+
+  async function viewActivity(params) {
+    if (!isAdmin()) return go('/', { replace: true });
+    const token = state.navToken;
+    loading('Activity log', 'team');
+    const person = params.get('user') || '';
+    const kind = params.get('kind') || '';
+    const qp = (extra = {}) => {
+      const p = new URLSearchParams({ ...(person ? { user: person } : {}), ...(kind ? { kind } : {}), ...extra });
+      return p.toString() ? `?${p}` : '';
+    };
+    const first = await api('GET', `/audit${qp()}`);
+    if (token !== state.navToken) return;
+    const kinds = [['', 'Everything'], ['leads', 'Leads'], ['team', 'Team'], ['logins', 'Logins'], ['downloads', 'Downloads']];
+    shell({
+      title: 'Activity log',
+      tab: 'team',
+      back: '/team',
+      body: html`
+        <p class="pad small muted">Edits with the old and new value, stage moves, deleted and restored leads, team changes, logins and downloads. Visits and calls are in each lead's history.</p>
+        <form class="filters pad" id="act-filters">
+          <select class="input" name="user" aria-label="Person"><option value="">Everyone</option>${state.meta.users.map((u) => html`<option value="${u.id}" ${new Raw(String(u.id) === person ? 'selected' : '')}>${u.name}</option>`)}</select>
+          ${seg('kind', kinds, kind)}
+        </form>
+        <div id="act-list">${first.entries.length ? changeList(first.entries, { dates: true }) : html`<p class="empty">Nothing recorded yet.</p>`}</div>
+        ${first.more ? html`<div class="pad"><button class="btn secondary" type="button" id="act-more">Show older</button></div>` : ''}`,
+    });
+    const form = qs('#act-filters');
+    form.addEventListener('change', () => {
+      const d = new FormData(form);
+      const p = new URLSearchParams();
+      if (d.get('user')) p.set('user', d.get('user'));
+      if (d.get('kind')) p.set('kind', d.get('kind'));
+      go(`/activity${p.toString() ? `?${p}` : ''}`, { replace: true });
+    });
+    let all = first.entries;
+    on('#act-more', 'click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const more = await api('GET', `/audit${qp({ before: all[all.length - 1].id })}`);
+        all = all.concat(more.entries);
+        qs('#act-list').innerHTML = toHtml(changeList(all, { dates: true }));
+        if (!more.more) btn.remove();
+        else btn.disabled = false;
+      } catch (err) { toast(err.message); btn.disabled = false; }
+    });
+  }
+
+  async function viewDeleted() {
+    if (!isAdmin()) return go('/', { replace: true });
+    const token = state.navToken;
+    loading('Deleted leads', 'team');
+    const { leads } = await api('GET', '/trash');
+    if (token !== state.navToken) return;
+    shell({
+      title: 'Deleted leads',
+      tab: 'team',
+      back: '/team',
+      body: html`
+        <p class="pad small muted">Deleted leads keep their full visit history here. Restore puts one back exactly as it was, with the same salesperson.</p>
+        ${leads.length ? html`<ul class="trash">${leads.map((t) => html`<li>
+            <div class="c-head">${t.business_name}</div>
+            <div class="t-meta">${[t.area, t.city].filter(Boolean).join(', ')}${t.salesperson ? ` · ${t.salesperson}` : ''} · ${plural(t.visits, 'visit or call', 'visits and calls')}</div>
+            <div class="t-meta">Deleted ${fmtShort(t.deleted_at.slice(0, 10))}${t.deleted_by_name ? ` by ${t.deleted_by_name}` : ''}</div>
+            <div class="btn-row"><button class="btn small" type="button" data-restore="${t.lead_id}">Restore</button>
+              <button class="btn small danger" type="button" data-purge="${t.lead_id}" data-name="${t.business_name}">Delete for good</button></div>
+          </li>`)}</ul>` : html`<p class="empty">No deleted leads.</p>`}`,
+    });
+    on('[data-restore]', 'click', async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const r = await api('POST', `/trash/${e.currentTarget.dataset.restore}/restore`);
+        toast(`${r.lead.business_name} restored`);
+        go(`/leads/${r.lead.id}`);
+      } catch (err) { toast(err.message); e.currentTarget.disabled = false; }
+    });
+    on('[data-purge]', 'click', async (e) => {
+      const b = e.currentTarget;
+      if (!confirm(`Delete "${b.dataset.name}" and its history for good? This can't be undone.`)) return;
+      try {
+        await api('DELETE', `/trash/${b.dataset.purge}`);
+        toast('Deleted for good');
+        viewDeleted();
+      } catch (err) { toast(err.message); }
+    });
+  }
+
+  // ------------------------------------------------------------------
   // Router
   // ------------------------------------------------------------------
   const routes = [
@@ -1725,6 +1858,8 @@
     [/^\/plan$/, viewPlan, 'Plan', 'plan'],
     [/^\/team$/, viewTeam, 'Team', 'team'],
     [/^\/me$/, viewMe, 'My account', 'me'],
+    [/^\/activity$/, viewActivity, 'Activity log', 'team'],
+    [/^\/deleted$/, viewDeleted, 'Deleted leads', 'team'],
   ];
 
   async function route() {

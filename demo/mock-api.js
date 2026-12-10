@@ -119,7 +119,23 @@
   const when = (d, t) => pretty(d) + (t ? ` ${prettyTime(t)}` : '');
 
   // ---------- sample data (demo/sample-data.js) ----------
-  const db = { users: [], leads: [], acts: [], me: null, n: { u: 0, l: 0, a: 0 } };
+  const db = { users: [], leads: [], acts: [], audit: [], trash: [], me: null, n: { u: 0, l: 0, a: 0, g: 0 } };
+  // Activity log, as on the server (src/history.js).
+  const FIELD_WORDS = { business_name: 'business name', business_type: 'business type', outlets: 'outlets', city: 'city', area: 'area',
+    sub_area: 'sub-area', address: 'shop no. / building', latitude: 'location', longitude: 'location', owner_name: 'owner name',
+    owner_mobile: 'owner mobile', manager_name: 'manager name', manager_mobile: 'manager mobile', staff_name: 'staff name',
+    staff_mobile: 'staff mobile', business_mobile: 'business number', quote_amount: 'quotation amount', lost_reason: 'not-interested reason' };
+  const listWords = (w) => { w = [...new Set(w)]; return w.length <= 1 ? w.join('') : `${w.slice(0, -1).join(', ')} and ${w[w.length - 1]}`; };
+  function log(actor, action, summary, { lead = null, subject = null, details = null, at = null } = {}) {
+    const when = at || nowIso();
+    db.audit.push({ id: ++db.n.g, at: when, date: dfmt.format(new Date(when)), user_id: actor || null, action, lead_id: lead, subject_user_id: subject,
+      summary, details: details && Object.keys(details).length ? details : null });
+  }
+  const diff = (before, changes) => {
+    const d = {};
+    for (const [k, v] of Object.entries(changes)) if (String(before[k] ?? '') !== String(v ?? '')) d[k] = [before[k] ?? null, v ?? null];
+    return d;
+  };
   const addUser = (name, username, password, role, mobile, city, pin) => {
     const u = { id: ++db.n.u, name, username, password, pin: pin || null, fails: 0, locked: 0, role, mobile, city: city || null, active: 1, created_at: nowIso() };
     db.users.push(u);
@@ -185,6 +201,15 @@
         });
       });
     }
+    // A little history so the activity log isn't empty in the preview.
+    const ago = (days, h) => new Date(Date.now() - days * 864e5 - h * 36e5).toISOString();
+    const ravi = db.users.find((u) => u.username === 'ravi');
+    const first = db.leads.find((l) => l.owner_id === ravi.id && l.manager_mobile);
+    if (first) {
+      log(ravi.id, 'lead.edit', `Changed manager mobile on ${first.business_name}`, { lead: first.id, at: ago(2, 3),
+        details: { manager_mobile: ['9820011199', first.manager_mobile] } });
+    }
+    for (const u of db.users.filter((x) => x.role === 'sales')) log(u.id, 'login', 'Logged in', { subject: u.id, at: ago(1, 5) });
   })();
 
   // ---------- access rules ----------
@@ -421,12 +446,14 @@
       if (!u || !u.active || !u.pin) throw new E(401, 'Wrong mobile number or PIN.');
       if (!tryPin(u, b.pin)) throw new E(401, 'Wrong mobile number or PIN.');
       db.me = u.id;
+      log(u.id, 'login', 'Logged in', { subject: u.id });
       return { user: pub(u) };
     }
     const u = db.users.find((x) => x.username.toLowerCase() === String(b.username || '').trim().toLowerCase());
     if (!u || !u.active || !u.password || u.password !== b.password) throw new E(401, 'Wrong username or password.');
     if (u.role !== 'admin') throw new E(403, 'Salespeople log in with their mobile number and PIN. Ask your admin for your PIN.');
     db.me = u.id;
+    log(u.id, 'login', 'Logged in', { subject: u.id });
     return { user: pub(u) };
   });
   route('POST', /^\/logout$/, () => { db.me = null; return { ok: true }; });
@@ -553,11 +580,14 @@
     const l = blankLead({ ...data, owner_id: owner, created_by: u.id, created_date: t });
     db.leads.push(l);
     if (visit) record(l, u.id, visit);
+    log(u.id, 'lead.add', `Added ${l.business_name}${owner !== u.id ? ` for ${out(l).salesperson}` : ''}`, { lead: l.id });
     return { lead: out(l) };
   });
   route('GET', /^\/leads\/(\d+)$/, (q, b, id) => {
     const l = getLead(id);
-    return { lead: out(l), interactions: history(l), today: today() };
+    const res = { lead: out(l), interactions: history(l), today: today() };
+    if (me().role === 'admin') res.changes = auditRows((e) => e.lead_id === l.id).slice(0, 50);
+    return res;
   });
   route('PATCH', /^\/leads\/(\d+)$/, (q, b, id) => {
     const u = me();
@@ -576,14 +606,21 @@
     checkStage(st, { ...l, ...c });
     if (st !== 'not_interested') c.lost_reason = null;
     onePhone({ ...l, ...c });
+    const { owner_id: moved, ...rest } = diff(l, c);
+    const before = out(l).salesperson;
     Object.assign(l, c, { updated_at: nowIso() });
+    if (Object.keys(rest).length) log(u.id, 'lead.edit', `Changed ${listWords(Object.keys(rest).map((k) => FIELD_WORDS[k] || k))} on ${l.business_name}`, { lead: l.id, details: rest });
+    if (moved) log(u.id, 'lead.reassign', `Moved ${l.business_name} from ${before} to ${out(l).salesperson}`, { lead: l.id, details: { salesperson: [before, out(l).salesperson] } });
     return { lead: out(l) };
   });
   route('DELETE', /^\/leads\/(\d+)$/, (q, b, id) => {
     admin();
     const l = getLead(id);
+    const its = db.acts.filter((a) => a.lead_id === l.id);
+    db.trash.unshift({ lead: l, acts: its, deleted_at: nowIso(), deleted_by: me().id });
     db.leads = db.leads.filter((x) => x !== l);
     db.acts = db.acts.filter((a) => a.lead_id !== l.id);
+    log(me().id, 'lead.delete', `Deleted ${l.business_name}`, { lead: l.id });
     return { ok: true };
   });
   route('POST', /^\/leads\/(\d+)\/interactions$/, (q, b, id) => {
@@ -591,9 +628,13 @@
     const l = getLead(id);
     const a = parseAct(b, today());
     checkStage(a.status_after, a, l);
+    if (a.status_after && a.status_after !== l.status) logStage(u, l, a.status_after);
     record(l, u.id, a);
     return { lead: out(l), interactions: history(l) };
   });
+  function logStage(u, l, status) {
+    log(u.id, 'lead.stage', `Moved ${l.business_name} from ${LABELS[l.status]} to ${LABELS[status]}`, { lead: l.id, details: { stage: [LABELS[l.status], LABELS[status]] } });
+  }
   route('POST', /^\/leads\/(\d+)\/stage$/, (q, b, id) => {
     const u = me();
     const l = getLead(id);
@@ -605,6 +646,7 @@
     const extra = { quote_amount: amount(b.quote_amount), lost_reason: status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null };
     checkStage(status, extra, l);
     const done = DONE.includes(status);
+    logStage(u, l, status);
     record(l, u.id, {
       kind: 'note', date: today(), met_with: null, met_name: null, comment, status_after: status, ...extra,
       next_followup_date: done ? null : l.next_followup_date, next_followup_time: done ? null : l.next_followup_time,
@@ -785,7 +827,52 @@
     if (to.id === from.id) throw new E(400, 'Pick a different person.');
     let moved = 0;
     for (const l of db.leads) if (l.owner_id === from.id) { l.owner_id = to.id; l.updated_at = nowIso(); moved++; }
+    if (moved) log(me().id, 'lead.reassign_all', `Moved ${moved} lead${moved === 1 ? '' : 's'} from ${from.name} to ${to.name}`, { subject: from.id });
     return { moved };
+  });
+
+  // ---------- activity log and deleted leads ----------
+  const KINDS = { leads: (a) => a.startsWith('lead.') || a === 'import', team: (a) => a.startsWith('user.'), logins: (a) => a.startsWith('login'),
+    downloads: (a) => a.startsWith('export.') || a.startsWith('backup.') };
+  const nameOf = (id) => (db.users.find((u) => u.id === id) || {}).name || null;
+  const auditRows = (keep) => db.audit.filter(keep).sort((a, b) => b.id - a.id).map((e) => ({
+    ...e, user_name: nameOf(e.user_id), subject_name: nameOf(e.subject_user_id),
+    lead_exists: db.leads.some((l) => l.id === e.lead_id), lead_deleted: db.trash.some((t) => t.lead.id === e.lead_id),
+  }));
+  route('GET', /^\/audit$/, (q) => {
+    admin();
+    const person = Number(q.get('user'));
+    const kind = KINDS[q.get('kind')];
+    const lead = Number(q.get('lead'));
+    const before = Number(q.get('before'));
+    const limit = Math.min(Math.max(Number(q.get('limit')) || 50, 1), 200);
+    const rows = auditRows((e) => (!person || e.user_id === person || e.subject_user_id === person) && (!kind || kind(e.action))
+      && (!lead || e.lead_id === lead) && (!before || e.id < before));
+    return { entries: rows.slice(0, limit), more: rows.length > limit };
+  });
+  route('GET', /^\/trash$/, () => {
+    admin();
+    return { leads: db.trash.map((t) => ({ lead_id: t.lead.id, business_name: t.lead.business_name, city: t.lead.city, area: t.lead.area,
+      deleted_at: t.deleted_at, owner_id: t.lead.owner_id, salesperson: nameOf(t.lead.owner_id), deleted_by_name: nameOf(t.deleted_by),
+      visits: t.acts.filter((a) => a.kind !== 'note').length })) };
+  });
+  route('POST', /^\/trash\/(\d+)\/restore$/, (q, b, id) => {
+    admin();
+    const t = db.trash.find((x) => x.lead.id === Number(id));
+    if (!t) throw new E(404, 'That lead is not in the deleted list.');
+    db.trash = db.trash.filter((x) => x !== t);
+    db.leads.push(t.lead);
+    db.acts.push(...t.acts);
+    log(me().id, 'lead.restore', `Restored ${t.lead.business_name}`, { lead: t.lead.id });
+    return { lead: out(t.lead) };
+  });
+  route('DELETE', /^\/trash\/(\d+)$/, (q, b, id) => {
+    admin();
+    const t = db.trash.find((x) => x.lead.id === Number(id));
+    if (!t) throw new E(404, 'That lead is not in the deleted list.');
+    db.trash = db.trash.filter((x) => x !== t);
+    log(me().id, 'lead.purge', `Deleted ${t.lead.business_name} for good`, { lead: t.lead.id });
+    return { ok: true };
   });
 
   // ---------- fetch interception ----------
