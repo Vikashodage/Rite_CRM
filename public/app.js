@@ -1,0 +1,1320 @@
+'use strict';
+/* Rite CRM front end. Plain JS, no build step. Every value shown on screen goes
+   through the html`` template below, which escapes it. */
+(() => {
+  const $app = document.getElementById('app');
+  const $toast = document.getElementById('toast');
+
+  const state = {
+    user: null,
+    config: null,
+    meta: null,
+    navToken: 0,
+    navCount: 0,
+    badge: 0,
+  };
+
+  // ------------------------------------------------------------------
+  // Safe HTML templating
+  // ------------------------------------------------------------------
+  class Raw {
+    constructor(s) { this.s = s; }
+    toString() { return this.s; }
+  }
+  const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
+  const toHtml = (v) =>
+    v == null || v === false ? '' : v instanceof Raw ? v.s : Array.isArray(v) ? v.map(toHtml).join('') : esc(v);
+  function html(strings, ...vals) {
+    let out = strings[0];
+    for (let i = 0; i < vals.length; i++) out += toHtml(vals[i]) + strings[i + 1];
+    return new Raw(out);
+  }
+
+  // ------------------------------------------------------------------
+  // Icons (inline SVG, stroke = currentColor)
+  // ------------------------------------------------------------------
+  const svg = (d, cls = 'icon') =>
+    new Raw(
+      `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`
+    );
+  const I = {
+    phone: (c) => svg('<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z"/>', c),
+    chat: (c) => svg('<path d="M21 11.5a8.4 8.4 0 0 1-12.3 7.4L3 21l2.1-5.5A8.4 8.4 0 1 1 21 11.5z"/>', c),
+    home: (c) => svg('<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9v12h14V9"/>', c),
+    list: (c) => svg('<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/>', c),
+    plus: (c) => svg('<path d="M12 5v14M5 12h14"/>', c),
+    cal: (c) => svg('<rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4"/>', c),
+    user: (c) => svg('<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>', c),
+    back: (c) => svg('<path d="M15 18l-6-6 6-6"/>', c),
+    pin: (c) => svg('<path d="M12 22s7-6.2 7-12a7 7 0 0 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>', c),
+    team: (c) => svg('<circle cx="9" cy="8" r="3.5"/><path d="M2 20c0-3.5 3-5.5 7-5.5s7 2 7 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M22 20c0-3-2-4.8-5-5.3"/>', c),
+  };
+
+  // ------------------------------------------------------------------
+  // API
+  // ------------------------------------------------------------------
+  class ApiError extends Error {
+    constructor(message, status) {
+      super(message);
+      this.status = status;
+    }
+  }
+
+  async function api(method, path, body) {
+    const opts = { method, headers: { 'X-Requested-With': 'rite-crm' }, credentials: 'same-origin' };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    let res;
+    try {
+      res = await fetch('/api' + path, opts);
+    } catch {
+      throw new ApiError('No internet connection. Nothing was saved — try again when you have signal.', 0);
+    }
+    let data = null;
+    try { data = await res.json(); } catch { /* not JSON */ }
+    if (res.status === 401 && path !== '/login' && path !== '/me/password') {
+      state.user = null;
+      renderLogin();
+      throw new ApiError('Please log in again.', 401);
+    }
+    if (!res.ok) throw new ApiError((data && data.error) || `Request failed (${res.status}).`, res.status);
+    return data;
+  }
+
+  // ------------------------------------------------------------------
+  // Formatting helpers
+  // ------------------------------------------------------------------
+  const today = () => (state.config && state.config.today) || new Date().toISOString().slice(0, 10);
+  function addDays(d, n) {
+    const [y, m, dd] = d.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, dd + n)).toISOString().slice(0, 10);
+  }
+  function daysBetween(a, b) {
+    const pa = a.split('-').map(Number);
+    const pb = b.split('-').map(Number);
+    return Math.round((Date.UTC(pb[0], pb[1] - 1, pb[2]) - Date.UTC(pa[0], pa[1] - 1, pa[2])) / 864e5);
+  }
+  const asDate = (d) => {
+    const [y, m, dd] = d.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, dd));
+  };
+  const fmt = (d, opts) => asDate(d).toLocaleDateString('en-IN', { timeZone: 'UTC', ...opts });
+  const fmtShort = (d) => fmt(d, { weekday: 'short', day: 'numeric', month: 'short' });
+  const fmtLong = (d) => fmt(d, { weekday: 'long', day: 'numeric', month: 'long' });
+  function relDay(d) {
+    const n = daysBetween(today(), d);
+    if (n === 0) return 'today';
+    if (n === 1) return 'tomorrow';
+    if (n === -1) return 'yesterday';
+    if (n < 0) return `${-n} days late`;
+    return `in ${n} days`;
+  }
+  function dayLabel(d) {
+    const n = daysBetween(today(), d);
+    if (n === 0) return `Today, ${fmtShort(d)}`;
+    if (n === 1) return `Tomorrow, ${fmtShort(d)}`;
+    return fmtShort(d);
+  }
+  function dueClass(d) {
+    if (!d) return 'is-none';
+    const n = daysBetween(today(), d);
+    return n < 0 ? 'is-late' : n === 0 ? 'is-today' : 'is-soon';
+  }
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + 's'}`;
+
+  const LABEL = {
+    kind: { visit: 'Visit', call: 'Call', note: 'Note' },
+    met: { owner: 'Owner', manager: 'Manager', staff: 'Staff', other: 'Someone else' },
+    status: { new: 'New', interested: 'Interested', converted: 'Converted', not_interested: 'Not interested' },
+  };
+
+  function stamp(date, type, big) {
+    if (!date) {
+      return html`<span class="stamp is-none ${big ? 'big' : ''}" aria-label="No follow-up"><span class="d">–</span><span class="m">none</span></span>`;
+    }
+    const d = asDate(date);
+    const day = d.getUTCDate();
+    const mon = d.toLocaleDateString('en-IN', { timeZone: 'UTC', month: 'short' });
+    return html`<span class="stamp ${dueClass(date)} ${big ? 'big' : ''}" aria-label="${LABEL.kind[type] || 'Follow up'} ${fmtShort(date)}">
+      <span class="d">${day}</span><span class="m">${mon}</span>${type ? html`<span class="k">${LABEL.kind[type]}</span>` : ''}
+    </span>`;
+  }
+
+  // Phones
+  const cc = () => (state.config && state.config.country_code) || '91';
+  function dialable(p) {
+    if (!p) return null;
+    if (p.startsWith('+')) return p;
+    const digits = p.replace(/\D/g, '');
+    return digits.length === 10 ? `+${cc()}${digits}` : digits;
+  }
+  const telHref = (p) => 'tel:' + dialable(p);
+  const waHref = (p) => 'https://wa.me/' + dialable(p).replace(/\D/g, '');
+  function fmtPhone(p) {
+    if (!p) return '';
+    if (/^\d{10}$/.test(p)) return `${p.slice(0, 5)} ${p.slice(5)}`;
+    const m = p.match(/^\+(\d{1,3}?)(\d{10})$/);
+    if (m && m[1] === cc()) return `+${m[1]} ${m[2].slice(0, 5)} ${m[2].slice(5)}`;
+    return p;
+  }
+  function primaryContact(l) {
+    if (l.owner_mobile) return { phone: l.owner_mobile, name: l.owner_name || 'owner' };
+    if (l.manager_mobile) return { phone: l.manager_mobile, name: l.manager_name || 'manager' };
+    if (l.staff_mobile) return { phone: l.staff_mobile, name: l.staff_name || 'staff' };
+    return null;
+  }
+  const place = (l) => [l.area, l.city].filter(Boolean).join(', ');
+  function mapsHref(l) {
+    if (l.latitude != null && l.longitude != null) {
+      return `https://www.google.com/maps/search/?api=1&query=${l.latitude},${l.longitude}`;
+    }
+    const q = [l.business_name, l.address, l.area, l.city].filter(Boolean).join(', ');
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`;
+  }
+
+  const isAdmin = () => state.user && state.user.role === 'admin';
+
+  // ------------------------------------------------------------------
+  // UI plumbing
+  // ------------------------------------------------------------------
+  let toastTimer;
+  function toast(msg) {
+    $toast.textContent = msg;
+    $toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $toast.classList.remove('show'), 2600);
+  }
+
+  const qs = (sel, root = $app) => root.querySelector(sel);
+  const qsa = (sel, root = $app) => [...root.querySelectorAll(sel)];
+  function on(sel, evt, fn, root = $app) {
+    qsa(sel, root).forEach((el) => el.addEventListener(evt, fn));
+  }
+
+  function parseHash() {
+    const h = location.hash.replace(/^#/, '') || '/';
+    const [p, query = ''] = h.split('?');
+    return { path: p || '/', params: new URLSearchParams(query) };
+  }
+  function go(path, { replace } = {}) {
+    if (replace) location.replace('#' + path);
+    else location.hash = path;
+  }
+  function goBack(fallback) {
+    if (state.navCount > 1) history.back();
+    else go(fallback, { replace: true });
+  }
+
+  function navLink(href, icon, label, current, extra = '') {
+    return html`<a href="#${href}" ${new Raw(current ? 'aria-current="page"' : '')}>${icon}<span>${label}</span>${new Raw(extra)}</a>`;
+  }
+
+  function shell({ title, back, action, body, tab }) {
+    const badge = state.badge > 0 ? `<span class="badge" aria-label="${state.badge} due">${state.badge}</span>` : '';
+    $app.className = '';
+    $app.innerHTML = toHtml(html`
+      <div class="shell">
+        <header class="topbar">
+          ${back ? html`<button class="back" type="button" data-back="${back}" aria-label="Back">${I.back()}</button>` : ''}
+          <h1>${title}</h1>
+          ${action || ''}
+        </header>
+        <nav class="nav" aria-label="Main">
+          ${navLink('/', I.home(), 'Home', tab === 'home', badge)}
+          ${navLink('/leads', I.list(), 'Leads', tab === 'leads')}
+          <a href="#/leads/new" class="nav-add" ${new Raw(tab === 'add' ? 'aria-current="page"' : '')}><span class="add-disc">${I.plus()}</span><span>Add</span></a>
+          ${navLink('/plan', I.cal(), 'Plan', tab === 'plan')}
+          ${isAdmin() ? navLink('/team', I.team(), 'Team', tab === 'team') : navLink('/me', I.user(), 'Me', tab === 'me')}
+        </nav>
+        <main class="content" id="main">${body}</main>
+      </div>`);
+    on('[data-back]', 'click', (e) => goBack(e.currentTarget.dataset.back));
+    window.scrollTo(0, 0);
+  }
+
+  function loading(title, tab) {
+    shell({ title, tab, body: html`<p class="empty">Loading…</p>` });
+  }
+
+  function errorView(title, err, tab) {
+    shell({ title, tab, body: html`<div class="error-box">${err.message}</div><div class="pad"><a class="btn secondary" href="#/">Go to home</a></div>` });
+  }
+
+  function setBadge(n) {
+    state.badge = n;
+    document.title = n > 0 ? `(${n}) Rite CRM` : 'Rite CRM';
+    const a = qs('.nav a[href="#/"]');
+    if (!a) return;
+    let b = a.querySelector('.badge');
+    if (n > 0) {
+      if (!b) {
+        b = document.createElement('span');
+        b.className = 'badge';
+        a.appendChild(b);
+      }
+      b.textContent = n;
+      b.setAttribute('aria-label', `${n} due`);
+    } else if (b) b.remove();
+  }
+
+  // Admin "showing whose data" picker, remembered on this device.
+  const ownerFilter = () => (isAdmin() ? localStorage.getItem('rite.owner') || '' : '');
+  function ownerPicker() {
+    if (!isAdmin() || !state.meta || !state.meta.users) return '';
+    const cur = ownerFilter();
+    return html`<label class="owner-pick"><span>Showing</span>
+      <select class="input" id="owner-pick">
+        <option value="">Whole team</option>
+        ${state.meta.users.filter((u) => u.active).map((u) => html`<option value="${u.id}" ${new Raw(String(u.id) === cur ? 'selected' : '')}>${u.name}${u.id === state.user.id ? ' (you)' : ''}</option>`)}
+      </select></label>`;
+  }
+  function bindOwnerPicker(rerender) {
+    on('#owner-pick', 'change', (e) => {
+      localStorage.setItem('rite.owner', e.target.value);
+      rerender();
+    });
+  }
+  const ownerQuery = () => (ownerFilter() ? `owner=${encodeURIComponent(ownerFilter())}` : '');
+
+  // A lead row in any list.
+  function leadRow(l, { showStamp = true } = {}) {
+    const pc = primaryContact(l);
+    const sub = l.next_followup_note || l.last_comment || '';
+    const meta = [place(l), isAdmin() ? l.salesperson : null].filter(Boolean).join(' – ');
+    return html`<li class="ledger-row ${showStamp ? dueClass(l.next_followup_date) : 'no-stamp'}">
+      ${showStamp ? stamp(l.next_followup_date, l.next_followup_type) : ''}
+      <a class="ledger-main" href="#/leads/${l.id}">
+        <span class="ledger-title">${l.business_name}</span>
+        ${sub ? html`<span class="ledger-sub">${sub}</span>` : ''}
+        <span class="ledger-meta">${meta || (l.business_type || '')}${l.status !== 'new' && !showStamp ? ` – ${LABEL.status[l.status]}` : ''}</span>
+      </a>
+      ${pc ? html`<a class="call-btn" href="${telHref(pc.phone)}" aria-label="Call ${pc.name}">${I.phone()}</a>` : html`<span></span>`}
+    </li>`;
+  }
+
+  function ledger(list, opts) {
+    return html`<ul class="ledger">${list.map((l) => leadRow(l, opts))}</ul>`;
+  }
+
+  // ------------------------------------------------------------------
+  // Form helpers
+  // ------------------------------------------------------------------
+  function formData(form) {
+    const out = {};
+    for (const [k, v] of new FormData(form).entries()) out[k] = typeof v === 'string' ? v.trim() : v;
+    return out;
+  }
+
+  function seg(name, options, checked, { required } = {}) {
+    return html`<div class="seg" role="radiogroup">
+      ${options.map(([value, label]) => html`<label><input type="radio" name="${name}" value="${value}" ${new Raw(String(checked) === String(value) ? 'checked' : '')} ${new Raw(required ? 'required' : '')}><span>${label}</span></label>`)}
+    </div>`;
+  }
+
+  function field(label, input, { hint, required } = {}) {
+    return html`<label class="field"><span class="label">${label}${required ? html` <span class="req" aria-hidden="true">*</span>` : ''}</span>${input}${hint ? html`<span class="hint">${hint}</span>` : ''}</label>`;
+  }
+
+  function showError(form, err) {
+    let box = qs('.error-box', form);
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'error-box';
+      box.setAttribute('role', 'alert');
+      form.prepend(box);
+    }
+    box.textContent = err.message || String(err);
+    box.scrollIntoView({ block: 'center' });
+  }
+
+  // Keep unsaved form input on the phone if the app is closed mid-entry.
+  function draftKeep(form, key) {
+    const k = 'rite.draft.' + key;
+    const saved = localStorage.getItem(k);
+    if (saved) {
+      try {
+        const data = JSON.parse(saved);
+        for (const [name, value] of Object.entries(data)) {
+          const els = form.querySelectorAll(`[name="${CSS.escape(name)}"]`);
+          els.forEach((el) => {
+            if (el.type === 'radio') el.checked = el.value === value;
+            else el.value = value;
+          });
+        }
+        const note = document.createElement('div');
+        note.className = 'warn-box';
+        note.innerHTML = 'Restored what you typed last time. <button type="button" class="linkish">Clear it</button>';
+        note.querySelector('button').addEventListener('click', () => {
+          localStorage.removeItem(k);
+          form.reset();
+          note.remove();
+          form.dispatchEvent(new Event('change'));
+        });
+        form.prepend(note);
+        form.dispatchEvent(new Event('change'));
+      } catch { localStorage.removeItem(k); }
+    }
+    let t;
+    form.addEventListener('input', () => {
+      clearTimeout(t);
+      t = setTimeout(() => localStorage.setItem(k, JSON.stringify(formData(form))), 400);
+    });
+    return () => { clearTimeout(t); localStorage.removeItem(k); };
+  }
+
+  // Location capture
+  function geoBlock(lat, lng) {
+    const has = lat != null && lng != null && lat !== '' && lng !== '';
+    return html`<div class="geo">
+      <input type="hidden" name="latitude" value="${has ? lat : ''}">
+      <input type="hidden" name="longitude" value="${has ? lng : ''}">
+      <button type="button" class="btn secondary small" data-geo>${I.pin('icon sm')} ${has ? 'Update location' : 'Add my current location'}</button>
+      <span class="small muted" data-geo-status>${has ? 'Location saved.' : 'Saves the map pin for this shop.'}</span>
+    </div>`;
+  }
+  function bindGeo(form) {
+    const btn = qs('[data-geo]', form);
+    if (!btn) return;
+    const status = qs('[data-geo-status]', form);
+    btn.addEventListener('click', () => {
+      if (!navigator.geolocation) {
+        status.textContent = "This phone doesn't share location with the browser.";
+        return;
+      }
+      status.textContent = 'Finding you…';
+      btn.disabled = true;
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          form.elements.latitude.value = pos.coords.latitude.toFixed(6);
+          form.elements.longitude.value = pos.coords.longitude.toFixed(6);
+          status.textContent = `Location saved (within ${Math.round(pos.coords.accuracy)} m).`;
+          btn.disabled = false;
+          form.dispatchEvent(new Event('input'));
+        },
+        (err) => {
+          status.textContent =
+            err.code === 1
+              ? 'Location is blocked. Allow it for this site in your browser settings.'
+              : "Couldn't get your location. Try again outdoors.";
+          btn.disabled = false;
+        },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+      );
+    });
+  }
+
+  // Next follow-up picker shared by "new lead" and "log visit".
+  function followupBlock(values = {}) {
+    const t = today();
+    const quick = [
+      ['1', 'Tomorrow'],
+      ['3', 'In 3 days'],
+      ['7', 'In a week'],
+      ['none', 'No follow-up'],
+    ];
+    return html`<fieldset class="fieldset" data-followup>
+      <legend>Next follow-up</legend>
+      <span class="hint muted small">When did they ask you to come back or call?</span>
+      <div class="field">${seg('fu_quick', quick, values.fu_quick || '')}</div>
+      <div class="row-2">
+        ${field('Date', html`<input class="input" type="date" name="next_followup_date" min="${t}" value="${values.next_followup_date || ''}">`)}
+        <div class="field"><span class="label">Visit or call</span>${seg('next_followup_type', [['visit', 'Visit'], ['call', 'Call']], values.next_followup_type || 'visit')}</div>
+      </div>
+      ${field('What to do next', html`<input class="input" name="next_followup_note" maxlength="300" placeholder="e.g. Bring price list, meet the owner" value="${values.next_followup_note || ''}">`)}
+      <p class="small muted" data-fu-summary></p>
+    </fieldset>`;
+  }
+  function bindFollowup(form) {
+    const box = qs('[data-followup]', form);
+    if (!box) return;
+    const date = form.elements.next_followup_date;
+    const summary = qs('[data-fu-summary]', box);
+    const update = () => {
+      const quick = form.elements.fu_quick.value;
+      const none = quick === 'none';
+      date.disabled = none;
+      if (none) date.value = '';
+      const type = form.elements.next_followup_type.value;
+      summary.textContent = none
+        ? 'No follow-up will be scheduled.'
+        : date.value
+          ? `${LABEL.kind[type]} on ${fmtLong(date.value)} (${relDay(date.value)}). It will show on your home screen that day and the day before.`
+          : '';
+    };
+    qsa('input[name="fu_quick"]', box).forEach((r) =>
+      r.addEventListener('change', () => {
+        if (r.value !== 'none') date.value = addDays(today(), Number(r.value));
+        update();
+      })
+    );
+    date.addEventListener('change', () => {
+      const n = date.value ? daysBetween(today(), date.value) : null;
+      qsa('input[name="fu_quick"]', box).forEach((r) => (r.checked = String(n) === r.value));
+      update();
+    });
+    form.addEventListener('change', update);
+    update();
+  }
+  function readFollowup(d) {
+    if (d.fu_quick === 'none') return { next_followup_date: null };
+    return {
+      next_followup_date: d.next_followup_date || null,
+      next_followup_type: d.next_followup_type || 'visit',
+      next_followup_note: d.next_followup_note || null,
+    };
+  }
+
+  // ------------------------------------------------------------------
+  // Login
+  // ------------------------------------------------------------------
+  function renderLogin() {
+    $app.className = '';
+    $app.innerHTML = toHtml(html`
+      <div class="login">
+        <form class="login-card" id="login" novalidate>
+          <h1>Rite CRM</h1>
+          <p>Log in to see today's visits and calls.</p>
+          ${field('Username', html`<input class="input" name="username" autocomplete="username" autocapitalize="none" required>`)}
+          ${field('Password', html`<input class="input" type="password" name="password" autocomplete="current-password" required>`)}
+          <button class="btn block" type="submit">Log in</button>
+        </form>
+      </div>`);
+    const form = qs('#login');
+    form.elements.username.focus();
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = formData(form);
+      if (!d.username || !d.password) return showError(form, new Error('Enter your username and password.'));
+      const btn = qs('button[type="submit"]', form);
+      btn.disabled = true;
+      try {
+        await api('POST', '/login', d);
+        await boot();
+      } catch (err) {
+        showError(form, err);
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Dashboard
+  // ------------------------------------------------------------------
+  async function viewDashboard() {
+    const token = state.navToken;
+    loading('Home', 'home');
+    const d = await api('GET', '/dashboard?' + ownerQuery());
+    if (token !== state.navToken) return;
+    if (!ownerFilter()) setBadge(d.overdue.length + d.due_today.length);
+
+    const who = (() => {
+      if (!isAdmin()) return 'you';
+      const id = ownerFilter();
+      if (!id) return 'the team';
+      const u = state.meta.users.find((x) => String(x.id) === id);
+      return u ? u.name : 'they';
+    })();
+    const subject = who === 'you' ? 'You have' : `${who[0].toUpperCase()}${who.slice(1)} has`;
+
+    const nToday = d.due_today.length;
+    const nTom = d.due_tomorrow.length;
+    const nLate = d.overdue.length;
+    const a = d.activity.today;
+    const summary = html`
+      ${subject} <strong>${plural(nToday, 'follow-up')} today</strong> and <strong>${nTom} tomorrow</strong>.
+      ${nLate ? html`<span class="late">${nLate === 1 ? '1 follow-up is' : `${nLate} follow-ups are`} overdue.</span>` : ''}`;
+    const did =
+      a.visits + a.calls + a.new_leads === 0
+        ? `Nothing logged yet today.`
+        : `Logged today: ${plural(a.visits, 'visit')}, ${plural(a.calls, 'call')}, ${plural(a.new_leads, 'new shop')}.`;
+    const w = d.activity.week;
+
+    const later = d.next_days.length
+      ? html`<h2 class="section-head"><span>Later this week</span><a href="#/plan">Open plan</a></h2>
+          <ul class="ledger">${d.next_days.map((x) => html`<li class="ledger-row no-stamp"><a class="ledger-main" href="#/plan?day=${x.date}"><span class="ledger-title">${fmtLong(x.date)}</span></a><span class="count small muted">${plural(x.n, 'follow-up')}</span></li>`)}</ul>`
+      : '';
+
+    const team =
+      isAdmin() && !ownerFilter() && d.team
+        ? html`<h2 class="section-head"><span>Team today</span><a href="#/team">Manage team</a></h2>
+          <div class="table-wrap"><table class="team-table">
+            <thead><tr><th scope="col">Name</th><th scope="col">Visits</th><th scope="col">Calls</th><th scope="col">New</th><th scope="col">Week visits</th><th scope="col">Due today</th><th scope="col">Overdue</th></tr></thead>
+            <tbody>${d.team.map((t) => html`<tr>
+              <td><button class="linkish" data-owner="${t.id}">${t.name}</button></td>
+              <td class="num">${t.visits_today}</td><td class="num">${t.calls_today}</td><td class="num">${t.new_today}</td>
+              <td class="num">${t.visits_week}</td><td class="num">${t.due_today}</td><td class="num ${t.overdue ? 'late' : ''}">${t.overdue}</td>
+            </tr>`)}</tbody>
+          </table></div>`
+        : '';
+
+    shell({
+      title: 'Home',
+      tab: 'home',
+      body: html`
+        ${ownerPicker()}
+        <p class="lede"><span class="date">${fmtLong(d.today)}</span>${summary}</p>
+        <p class="pad small muted">${did} This week: ${plural(w.visits, 'visit')}, ${plural(w.calls, 'call')}, ${plural(w.new_leads, 'new shop')}.</p>
+        ${team}
+        ${nLate ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${nLate}</span></h2>${ledger(d.overdue)}` : ''}
+        <h2 class="section-head is-today"><span>Today</span><span class="count">${nToday}</span></h2>
+        ${nToday ? ledger(d.due_today) : html`<p class="empty">Nothing due today. <a href="#/leads/new">Add a new visit</a></p>`}
+        <h2 class="section-head"><span>Tomorrow, ${fmtShort(d.tomorrow)}</span><span class="count">${nTom}</span></h2>
+        ${nTom ? ledger(d.due_tomorrow) : html`<p class="empty">Nothing planned for tomorrow yet.</p>`}
+        ${later}`,
+    });
+    bindOwnerPicker(viewDashboard);
+    on('[data-owner]', 'click', (e) => {
+      localStorage.setItem('rite.owner', e.currentTarget.dataset.owner);
+      viewDashboard();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Leads list
+  // ------------------------------------------------------------------
+  async function viewLeads(params) {
+    const token = state.navToken;
+    const f = {
+      q: params.get('q') || '',
+      status: params.get('status') || '',
+      city: params.get('city') || '',
+      due: params.get('due') || '',
+      sort: params.get('sort') || 'recent',
+    };
+    const limit = 50;
+    let offset = 0;
+    let seq = 0;
+    const query = () => {
+      const p = new URLSearchParams();
+      for (const [k, v] of Object.entries(f)) if (v) p.set(k, v);
+      if (ownerFilter()) p.set('owner', ownerFilter());
+      return p;
+    };
+
+    const dueChips = [['', 'All'], ['overdue', 'Overdue'], ['today', 'Today'], ['tomorrow', 'Tomorrow'], ['week', 'Next 7 days'], ['none', 'No follow-up']];
+    const opt = (v, label, cur) => html`<option value="${v}" ${new Raw(v === cur ? 'selected' : '')}>${label}</option>`;
+
+    shell({
+      title: 'Leads',
+      tab: 'leads',
+      body: html`
+        ${ownerPicker()}
+        <form class="toolbar" id="filters" role="search">
+          <label class="search"><span class="sr-only">Search</span><input class="input" type="search" name="q" value="${f.q}" placeholder="Search shop, person, area or number" autocomplete="off"></label>
+          <label><span class="sr-only">Status</span><select class="input" name="status">
+            ${opt('', 'Status', f.status)}${opt('open', 'Open', f.status)}
+            ${Object.entries(LABEL.status).map(([v, l]) => opt(v, l, f.status))}
+          </select></label>
+          <label><span class="sr-only">City</span><select class="input" name="city">
+            ${opt('', 'All cities', f.city)}${(state.meta.cities || []).map((c) => opt(c, c, f.city))}
+          </select></label>
+          <label><span class="sr-only">Sort</span><select class="input" name="sort">
+            ${opt('recent', 'Recent', f.sort)}${opt('followup', 'By follow-up', f.sort)}${opt('name', 'A–Z', f.sort)}${opt('created', 'Newest', f.sort)}
+          </select></label>
+        </form>
+        <div class="chips" role="group" aria-label="Follow-up">
+          ${dueChips.map(([v, l]) => html`<button type="button" class="chip" data-due="${v}" aria-pressed="${f.due === v}">${l}</button>`)}
+        </div>
+        <div id="leads-results" aria-live="polite"><p class="empty">Loading…</p></div>`,
+    });
+
+    async function refresh() {
+      const my = ++seq;
+      offset = 0;
+      const data = await api('GET', `/leads?${query()}&limit=${limit}`);
+      if (my !== seq || token !== state.navToken) return;
+      const box = qs('#leads-results');
+      const filtered = f.q || f.status || f.city || f.due;
+      box.innerHTML = toHtml(html`
+        <p class="pad small muted">${plural(data.total, 'lead')}</p>
+        ${data.leads.length ? ledger(data.leads) : html`<p class="empty">${filtered ? 'No leads match these filters.' : 'No leads yet.'} <a href="#/leads/new">Add a lead</a></p>`}
+        <div class="more-btn">${data.total > limit ? html`<button class="btn secondary" type="button" id="more">Show more</button>` : ''}</div>`);
+      on('#more', 'click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        offset += limit;
+        try {
+          const more = await api('GET', `/leads?${query()}&limit=${limit}&offset=${offset}`);
+          qs('#leads-results .ledger').insertAdjacentHTML('beforeend', toHtml(more.leads.map((l) => leadRow(l))));
+          if (offset + limit >= more.total) btn.remove();
+          else btn.disabled = false;
+        } catch (err) { toast(err.message); btn.disabled = false; }
+      });
+    }
+
+    // Filters update the address (so Back keeps them) without re-drawing the page.
+    const apply = () => {
+      const p = new URLSearchParams(Object.entries(f).filter(([, v]) => v));
+      history.replaceState(null, '', '#/leads' + (p.toString() ? '?' + p : ''));
+      refresh().catch((err) => toast(err.message));
+    };
+    const form = qs('#filters');
+    let t;
+    form.elements.q.addEventListener('input', (e) => {
+      clearTimeout(t);
+      t = setTimeout(() => { f.q = e.target.value.trim(); apply(); }, 300);
+    });
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      clearTimeout(t);
+      f.q = form.elements.q.value.trim();
+      form.elements.q.blur();
+      apply();
+    });
+    ['status', 'city', 'sort'].forEach((n) => form.elements[n].addEventListener('change', (e) => { f[n] = e.target.value; apply(); }));
+    on('[data-due]', 'click', (e) => {
+      f.due = e.currentTarget.dataset.due;
+      qsa('[data-due]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.due === f.due)));
+      apply();
+    });
+    bindOwnerPicker(() => refresh().catch((err) => toast(err.message)));
+    await refresh();
+  }
+
+  // ------------------------------------------------------------------
+  // Lead detail
+  // ------------------------------------------------------------------
+  async function viewLead(params, id) {
+    const token = state.navToken;
+    loading('Lead', 'leads');
+    const { lead: l, interactions } = await api('GET', `/leads/${id}`);
+    if (token !== state.navToken) return;
+
+    const contacts = [
+      ['Owner', l.owner_name, l.owner_mobile],
+      ['Manager', l.manager_name, l.manager_mobile],
+      ['Staff', l.staff_name, l.staff_mobile],
+    ].filter(([, n, p]) => n || p);
+
+    const next = l.next_followup_date
+      ? html`${stamp(l.next_followup_date, l.next_followup_type, true)}
+          <div class="what"><strong>${LABEL.kind[l.next_followup_type]} ${relDay(l.next_followup_date)}</strong>
+          <span class="muted">${fmtLong(l.next_followup_date)}</span>
+          ${l.next_followup_note ? html`<div>${l.next_followup_note}</div>` : ''}</div>`
+      : html`${stamp(null, null, true)}<div class="what"><strong>No follow-up planned</strong><span class="muted">Log a visit or call to plan the next one.</span></div>`;
+
+    const timeline = interactions.length
+      ? html`<ol class="timeline">${interactions.map((i) => html`<li class="k-${i.kind}">
+          <div class="t-head">${LABEL.kind[i.kind]}${i.met_with ? ` with ${i.met_name || LABEL.met[i.met_with].toLowerCase()}${i.met_name ? ` (${LABEL.met[i.met_with].toLowerCase()})` : ''}` : ''}</div>
+          <div class="t-meta">${fmtShort(i.date)}${isAdmin() || i.user_id !== state.user.id ? `, by ${i.user_name}` : ''}${i.status_after ? ` – marked ${LABEL.status[i.status_after].toLowerCase()}` : ''}${i.latitude != null ? ' – location saved' : ''}</div>
+          ${i.comment ? html`<p class="t-body">${i.comment}</p>` : ''}
+          ${i.kind !== 'note' && i.next_followup_date ? html`<div class="t-next">Next: ${LABEL.kind[i.next_followup_type].toLowerCase()} on ${fmtShort(i.next_followup_date)}${i.next_followup_note ? ` – ${i.next_followup_note}` : ''}</div>` : ''}
+        </li>`)}</ol>`
+      : html`<p class="empty">No visits or calls logged yet.</p>`;
+
+    const adminPanel = isAdmin()
+      ? html`<details class="panel"><summary>Admin: assign or delete</summary><div class="inner">
+          <form id="assign" class="field">
+            <span class="label">Salesperson</span>
+            <div class="row-2"><select class="input" name="owner_id">${state.meta.users.filter((u) => u.active || u.id === l.owner_id).map((u) => html`<option value="${u.id}" ${new Raw(u.id === l.owner_id ? 'selected' : '')}>${u.name}</option>`)}</select>
+            <button class="btn secondary" type="submit">Assign</button></div>
+          </form>
+          <div class="field"><button class="btn danger" type="button" id="delete-lead">Delete this lead</button>
+          <span class="hint">Deletes the lead and its full visit history. This can't be undone.</span></div>
+        </div></details>`
+      : '';
+
+    shell({
+      title: l.business_name,
+      back: '/leads',
+      tab: 'leads',
+      action: html`<a class="topbar-action" href="#/leads/${l.id}/edit">Edit</a>`,
+      body: html`
+        <div class="lead-head">
+          <h2>${l.business_name}</h2>
+          <p class="where">${[l.business_type, place(l)].filter(Boolean).join(' in ')}</p>
+          <span class="status s-${l.status}">${LABEL.status[l.status]}</span>
+          ${isAdmin() ? html` <span class="small muted">Handled by ${l.salesperson}</span>` : ''}
+        </div>
+        <div class="next-box">${next}</div>
+        <div id="reschedule-wrap"></div>
+        ${contacts.length ? html`<ul class="contacts">${contacts.map(([role, name, phone]) => html`<li class="contact">
+            <div class="who"><strong>${name || role}</strong><span>${name ? role : ''}${name && phone ? ', ' : ''}${fmtPhone(phone)}</span></div>
+            ${phone ? html`<a class="call-btn wa" href="${waHref(phone)}" target="_blank" rel="noopener" aria-label="WhatsApp ${name || role}">${I.chat()}</a>
+              <a class="call-btn" href="${telHref(phone)}" aria-label="Call ${name || role}">${I.phone()}</a>` : ''}
+          </li>`)}</ul>` : ''}
+        <div class="detail-actions">
+          <a class="btn" href="#/leads/${l.id}/log">Log visit or call</a>
+          ${l.next_followup_date ? html`<button class="btn secondary" type="button" id="reschedule">Change date</button>` : ''}
+          <a class="btn secondary" href="${mapsHref(l)}" target="_blank" rel="noopener">${I.pin('icon sm')} Directions</a>
+        </div>
+        <dl class="kv">
+          ${l.address ? html`<div><dt>Address</dt><dd>${l.address}</dd></div>` : ''}
+          <div><dt>Added</dt><dd>${fmtShort(l.created_date)}</dd></div>
+          ${l.last_contact_date ? html`<div><dt>Last contact</dt><dd>${fmtShort(l.last_contact_date)} (${relDay(l.last_contact_date)})</dd></div>` : ''}
+        </dl>
+        <h2 class="section-head"><span>History</span><span class="count">${interactions.length}</span></h2>
+        ${timeline}
+        ${adminPanel}`,
+    });
+
+    on('#reschedule', 'click', () => {
+      const wrap = qs('#reschedule-wrap');
+      if (wrap.firstChild) { wrap.innerHTML = ''; return; }
+      wrap.innerHTML = toHtml(html`<form class="form" id="resched-form">
+        ${followupBlock({ next_followup_type: l.next_followup_type, next_followup_note: l.next_followup_note })}
+        <div class="fieldset">${field('Reason (optional)', html`<input class="input" name="reason" maxlength="300" placeholder="e.g. Shop was closed">`)}
+        <div class="btn-row field"><button class="btn" type="submit">Save new date</button><button class="btn secondary" type="button" id="resched-cancel">Cancel</button></div></div>
+      </form>`);
+      const form = qs('#resched-form');
+      bindFollowup(form);
+      form.elements.next_followup_date.focus();
+      on('#resched-cancel', 'click', () => (wrap.innerHTML = ''));
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const d = formData(form);
+        if (d.fu_quick !== 'none' && !d.next_followup_date) return showError(form, new Error('Pick a date, or choose "No follow-up".'));
+        try {
+          await api('POST', `/leads/${l.id}/followup`, { ...readFollowup(d), reason: d.reason });
+          toast(d.fu_quick === 'none' ? 'Follow-up cancelled' : 'Follow-up date changed');
+          viewLead(params, id);
+        } catch (err) { showError(form, err); }
+      });
+    });
+
+    on('#assign', 'submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('PATCH', `/leads/${l.id}`, { owner_id: Number(e.target.elements.owner_id.value) });
+        toast('Lead assigned');
+        viewLead(params, id);
+      } catch (err) { toast(err.message); }
+    });
+    on('#delete-lead', 'click', async () => {
+      if (!confirm(`Delete "${l.business_name}" and all its history? This can't be undone.`)) return;
+      try {
+        await api('DELETE', `/leads/${l.id}`);
+        toast('Lead deleted');
+        go('/leads', { replace: true });
+      } catch (err) { toast(err.message); }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // New / edit lead
+  // ------------------------------------------------------------------
+  async function viewLeadForm(params, id) {
+    const token = state.navToken;
+    const editing = !!id;
+    let l = {};
+    if (editing) {
+      loading('Edit lead', 'leads');
+      l = (await api('GET', `/leads/${id}`)).lead;
+      if (token !== state.navToken) return;
+    }
+    const m = state.meta;
+    const person = (role, key) => html`<div class="person">
+      ${field(`${role} name`, html`<input class="input" name="${key}_name" maxlength="100" autocomplete="off" value="${l[key + '_name'] || ''}">`)}
+      ${field(`${role} mobile`, html`<input class="input" type="tel" inputmode="tel" name="${key}_mobile" maxlength="20" autocomplete="off" value="${l[key + '_mobile'] || ''}">`)}
+    </div>`;
+
+    const visitBlock = editing
+      ? ''
+      : html`<fieldset class="fieldset">
+          <legend>This visit</legend>
+          <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], 'visit')}</div>
+          <div class="field"><span class="label">Whom did you meet?</span>${seg('met_with', Object.entries(LABEL.met), '')}</div>
+          ${field('Their name', html`<input class="input" name="met_name" maxlength="100" placeholder="Name of the person you met">`)}
+          ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required placeholder="e.g. Interested, wants a demo after Diwali. Currently buys from XYZ."></textarea>`, { required: true })}
+          <div class="field"><span class="label">How interested are they?</span>${seg('status', [['new', 'Not sure yet'], ['interested', 'Interested'], ['not_interested', 'Not interested'], ['converted', 'Converted']], 'new')}</div>
+        </fieldset>
+        ${followupBlock()}`;
+
+    const assign =
+      isAdmin() && !editing
+        ? html`<fieldset class="fieldset"><legend>Salesperson</legend>
+            ${field('Assign to', html`<select class="input" name="owner_id">${m.users.filter((u) => u.active).map((u) => html`<option value="${u.id}" ${new Raw(u.id === state.user.id ? 'selected' : '')}>${u.name}${u.id === state.user.id ? ' (you)' : ''}</option>`)}</select>`)}
+          </fieldset>`
+        : '';
+
+    shell({
+      title: editing ? 'Edit lead' : 'New lead',
+      back: editing ? `/leads/${id}` : '/',
+      tab: editing ? 'leads' : 'add',
+      body: html`
+        <form class="form" id="lead-form" novalidate>
+          <datalist id="dl-types">${m.business_types.map((t) => html`<option value="${t}">`)}</datalist>
+          <datalist id="dl-cities">${(m.cities || []).map((t) => html`<option value="${t}">`)}</datalist>
+          <datalist id="dl-areas">${(m.areas || []).map((t) => html`<option value="${t}">`)}</datalist>
+          <fieldset class="fieldset">
+            <legend>Business</legend>
+            ${field('Business name', html`<input class="input" name="business_name" maxlength="150" required autocomplete="off" value="${l.business_name || ''}">`, { required: true })}
+            ${field('Type of business', html`<input class="input" name="business_type" list="dl-types" maxlength="80" autocomplete="off" placeholder="Pick or type" value="${l.business_type || ''}">`)}
+            ${editing ? html`<div class="field"><span class="label">Status</span>${seg('status', Object.entries(LABEL.status), l.status)}</div>` : ''}
+          </fieldset>
+          <fieldset class="fieldset">
+            <legend>Location</legend>
+            <div class="row-2">
+              ${field('City', html`<input class="input" name="city" list="dl-cities" maxlength="80" required autocomplete="off" value="${l.city || ''}">`, { required: true })}
+              ${field('Area', html`<input class="input" name="area" list="dl-areas" maxlength="120" required autocomplete="off" placeholder="Locality / market" value="${l.area || ''}">`, { required: true })}
+            </div>
+            ${field('Address or landmark', html`<input class="input" name="address" maxlength="300" autocomplete="off" value="${l.address || ''}">`)}
+            ${geoBlock(l.latitude, l.longitude)}
+          </fieldset>
+          <fieldset class="fieldset">
+            <legend>Contacts</legend>
+            <span class="hint muted small">Add at least one mobile number.</span>
+            ${person('Owner', 'owner')}
+            ${person('Manager', 'manager')}
+            ${person('Staff', 'staff')}
+            <div id="dupes"></div>
+          </fieldset>
+          ${visitBlock}
+          ${assign}
+          <div class="form-actions">
+            <button class="btn" type="submit">${editing ? 'Save changes' : 'Save lead'}</button>
+          </div>
+        </form>`,
+    });
+
+    const form = qs('#lead-form');
+    bindGeo(form);
+    bindFollowup(form);
+    const clearDraft = editing ? () => {} : draftKeep(form, 'new-lead');
+
+    // Fill "their name" from the contacts section when they pick the role.
+    on('input[name="met_with"]', 'change', (e) => {
+      const n = form.elements[`${e.target.value}_name`];
+      if (n && n.value && !form.elements.met_name.value) form.elements.met_name.value = n.value;
+    });
+
+    // Warn about numbers that are already in the system.
+    const checkDupes = async () => {
+      const phones = ['owner_mobile', 'manager_mobile', 'staff_mobile'].map((k) => form.elements[k].value.trim()).filter((p) => p.replace(/\D/g, '').length >= 7);
+      const box = qs('#dupes');
+      if (!phones.length) { box.innerHTML = ''; return; }
+      try {
+        const r = await api('GET', `/leads/duplicates?phones=${encodeURIComponent(phones.join(','))}${editing ? `&exclude=${id}` : ''}`);
+        const parts = [];
+        if (r.mine.length) {
+          parts.push(html`<div class="warn-box">This number is already saved for ${r.mine.map((x, i) => html`${i ? ', ' : ''}<a href="#/leads/${x.id}">${x.business_name}${x.area ? ` (${x.area})` : ''}</a>`)}. Open it instead of adding the shop again?</div>`);
+        }
+        if (r.others) parts.push(html`<div class="warn-box">Another team member already has this number. Check with your admin before adding it again.</div>`);
+        box.innerHTML = toHtml(parts);
+      } catch { /* the warning is optional */ }
+    };
+    ['owner_mobile', 'manager_mobile', 'staff_mobile'].forEach((k) => form.elements[k].addEventListener('blur', checkDupes));
+    if (editing) checkDupes();
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = formData(form);
+      const missing = [];
+      if (!d.business_name) missing.push('business name');
+      if (!d.city) missing.push('city');
+      if (!d.area) missing.push('area');
+      if (!d.owner_mobile && !d.manager_mobile && !d.staff_mobile) missing.push('at least one mobile number');
+      if (!editing) {
+        if (!d.comment) missing.push('what they said');
+        const closed = d.status === 'converted' || d.status === 'not_interested';
+        if (!closed && d.fu_quick !== 'none' && !d.next_followup_date) missing.push('a follow-up date (or choose "No follow-up")');
+      }
+      if (missing.length) return showError(form, new Error(`Please add ${missing.join(', ')}.`));
+
+      const lead = {
+        business_name: d.business_name,
+        business_type: d.business_type,
+        city: d.city,
+        area: d.area,
+        address: d.address,
+        latitude: d.latitude || null,
+        longitude: d.longitude || null,
+        owner_name: d.owner_name, owner_mobile: d.owner_mobile,
+        manager_name: d.manager_name, manager_mobile: d.manager_mobile,
+        staff_name: d.staff_name, staff_mobile: d.staff_mobile,
+      };
+      const btn = qs('button[type="submit"]', form);
+      btn.disabled = true;
+      try {
+        if (editing) {
+          lead.status = d.status;
+          await api('PATCH', `/leads/${id}`, lead);
+          toast('Changes saved');
+          go(`/leads/${id}`, { replace: true });
+        } else {
+          lead.status = d.status;
+          if (d.owner_id) lead.owner_id = Number(d.owner_id);
+          lead.visit = {
+            kind: d.kind,
+            met_with: d.met_with || null,
+            met_name: d.met_name,
+            comment: d.comment,
+            latitude: d.latitude || null,
+            longitude: d.longitude || null,
+            ...readFollowup(d),
+          };
+          const r = await api('POST', '/leads', lead);
+          clearDraft();
+          state.meta = await api('GET', '/meta');
+          toast('Lead saved');
+          go(`/leads/${r.lead.id}`, { replace: true });
+        }
+      } catch (err) {
+        showError(form, err);
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Log a visit / call
+  // ------------------------------------------------------------------
+  async function viewLog(params, id) {
+    const token = state.navToken;
+    loading('Log visit or call', 'leads');
+    const { lead: l } = await api('GET', `/leads/${id}`);
+    if (token !== state.navToken) return;
+    const kind = params.get('kind') === 'call' ? 'call' : 'visit';
+
+    shell({
+      title: l.business_name,
+      back: `/leads/${id}`,
+      tab: 'leads',
+      body: html`
+        <form class="form" id="log-form" novalidate>
+          <fieldset class="fieldset">
+            <legend>What happened</legend>
+            <div class="field"><span class="label">Type</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], kind)}</div>
+            ${field('Date', html`<input class="input" type="date" name="date" max="${today()}" value="${today()}">`)}
+            <div class="field"><span class="label">Whom did you speak to?</span>${seg('met_with', Object.entries(LABEL.met), '')}</div>
+            ${field('Their name', html`<input class="input" name="met_name" maxlength="100">`)}
+            ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required></textarea>`, { required: true })}
+            <div class="field"><span class="label">Status</span>${seg('status', Object.entries(LABEL.status), l.status)}</div>
+            <div data-geo-wrap>${geoBlock()}</div>
+          </fieldset>
+          ${followupBlock({ next_followup_type: kind })}
+          <div class="form-actions"><button class="btn" type="submit">Save</button></div>
+        </form>`,
+    });
+
+    const form = qs('#log-form');
+    bindGeo(form);
+    bindFollowup(form);
+    const clearDraft = draftKeep(form, `log-${id}`);
+    const names = { owner: l.owner_name, manager: l.manager_name, staff: l.staff_name };
+    on('input[name="met_with"]', 'change', (e) => {
+      if (names[e.target.value] && !form.elements.met_name.value) form.elements.met_name.value = names[e.target.value];
+    });
+    const geoWrap = qs('[data-geo-wrap]');
+    const syncKind = () => { geoWrap.hidden = form.elements.kind.value !== 'visit'; };
+    on('input[name="kind"]', 'change', syncKind);
+    syncKind();
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = formData(form);
+      const closed = d.status === 'converted' || d.status === 'not_interested';
+      if (!d.comment) return showError(form, new Error('Write what they said.'));
+      if (!closed && d.fu_quick !== 'none' && !d.next_followup_date) {
+        return showError(form, new Error('Pick the next follow-up date, or choose "No follow-up".'));
+      }
+      const btn = qs('button[type="submit"]', form);
+      btn.disabled = true;
+      try {
+        await api('POST', `/leads/${id}/interactions`, {
+          kind: d.kind,
+          date: d.date,
+          met_with: d.met_with || null,
+          met_name: d.met_name,
+          comment: d.comment,
+          status: d.status,
+          latitude: d.kind === 'visit' ? d.latitude || null : null,
+          longitude: d.kind === 'visit' ? d.longitude || null : null,
+          ...readFollowup(d),
+        });
+        clearDraft();
+        toast(d.kind === 'call' ? 'Call saved' : 'Visit saved');
+        go(`/leads/${id}`, { replace: true });
+      } catch (err) {
+        showError(form, err);
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Plan: follow-ups by day
+  // ------------------------------------------------------------------
+  async function viewPlan(params) {
+    const token = state.navToken;
+    const t = today();
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(params.get('from') || '') ? params.get('from') : t;
+    const selected = params.get('day') || '';
+    loading('Plan', 'plan');
+    const d = await api('GET', `/plan?from=${from}&days=14&${ownerQuery()}`);
+    if (token !== state.navToken) return;
+
+    const days = selected ? d.days.filter((x) => x.date === selected) : d.days;
+    const withItems = days.filter((x) => x.items.length);
+    const total = d.days.reduce((s, x) => s + x.items.length, 0);
+    const link = (p) => '#/plan?' + new URLSearchParams(Object.entries(p).filter(([, v]) => v)).toString();
+
+    shell({
+      title: 'Plan',
+      tab: 'plan',
+      body: html`
+        ${ownerPicker()}
+        <div class="strip-nav">
+          ${from > t ? html`<a href="${link({ from: addDays(from, -14) < t ? '' : addDays(from, -14) })}">Earlier</a>` : html`<span></span>`}
+          <span class="small muted">${fmtShort(d.from)} to ${fmtShort(d.to)}</span>
+          <a href="${link({ from: addDays(from, 14) })}">Later</a>
+        </div>
+        <div class="strip" role="group" aria-label="Pick a day">
+          ${d.days.map((x) => {
+            const dt = asDate(x.date);
+            return html`<a class="strip-day ${x.items.length ? 'has' : ''} ${x.date === t ? 'is-today' : ''}" href="${link({ from: from === t ? '' : from, day: selected === x.date ? '' : x.date })}" aria-pressed="${selected === x.date}">
+              <span class="dow">${x.date === t ? 'Today' : dt.toLocaleDateString('en-IN', { timeZone: 'UTC', weekday: 'short' })}</span>
+              <span class="d">${dt.getUTCDate()}</span>
+              <span class="n">${x.items.length || ''}</span>
+            </a>`;
+          })}
+        </div>
+        ${!selected && d.overdue.length ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${d.overdue.length}</span></h2>${ledger(d.overdue)}` : ''}
+        ${withItems.length
+          ? withItems.map((x) => html`<h2 class="section-head ${x.date === t ? 'is-today' : ''}"><span>${dayLabel(x.date)}</span><span class="count">${x.items.length}</span></h2>${ledger(x.items)}`)
+          : html`<p class="empty">${selected ? `Nothing planned for ${fmtLong(selected)}.` : total ? '' : 'No follow-ups in these two weeks.'}</p>`}
+        ${selected ? html`<div class="more-btn"><a class="btn secondary" href="${link({ from: from === t ? '' : from })}">Show all days</a></div>` : ''}`,
+    });
+    bindOwnerPicker(() => viewPlan(params));
+  }
+
+  // ------------------------------------------------------------------
+  // Team (admin)
+  // ------------------------------------------------------------------
+  async function viewTeam(notice) {
+    if (!isAdmin()) return go('/', { replace: true });
+    const token = state.navToken;
+    loading('Team', 'team');
+    const { users } = await api('GET', '/users');
+    if (token !== state.navToken) return;
+    const active = users.filter((u) => u.active);
+    const genPw = () => {
+      const a = new Uint8Array(6);
+      crypto.getRandomValues(a);
+      return 'rite-' + [...a].map((b) => (b % 36).toString(36)).join('');
+    };
+
+    shell({
+      title: 'Team',
+      tab: 'team',
+      action: html`<a class="topbar-action" href="#/me">My account</a>`,
+      body: html`
+        ${notice ? html`<div class="ok-box pad" role="status">${notice}</div>` : ''}
+        <details class="panel" ${new Raw(users.length <= 1 ? 'open' : '')}><summary>Add a salesperson</summary><div class="inner">
+          <form id="add-user" novalidate>
+            ${field('Full name', html`<input class="input" name="name" required maxlength="100" autocomplete="off">`, { required: true })}
+            <div class="row-2">
+              ${field('Username', html`<input class="input" name="username" required maxlength="40" autocapitalize="none" autocomplete="off" placeholder="e.g. ravi">`, { required: true })}
+              ${field('Mobile', html`<input class="input" type="tel" name="mobile" maxlength="20" autocomplete="off">`)}
+            </div>
+            ${field('Starting password', html`<input class="input" name="password" required minlength="8" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Share it with them. They can change it from the Me page.' })}
+            <div class="field"><span class="label">Access</span>${seg('role', [['sales', 'Salesperson: sees only their own leads'], ['admin', 'Admin: sees everyone']], 'sales')}</div>
+            <div class="field"><button class="btn" type="submit">Add person</button></div>
+          </form>
+        </div></details>
+        <h2 class="section-head"><span>People</span><span class="count">${active.length} active</span></h2>
+        <ul class="ledger">
+          ${users.map((u) => html`<li class="ledger-row no-stamp">
+            <details class="user-details">
+              <summary class="user-row"><span class="who"><strong>${u.name}${u.id === state.user.id ? ' (you)' : ''}</strong>
+                <span class="small muted">${u.username}${u.mobile ? `, ${fmtPhone(u.mobile)}` : ''}, ${plural(u.lead_count, 'lead')}</span></span>
+                ${u.role === 'admin' ? html`<span class="tag">Admin</span>` : ''}${u.active ? '' : html`<span class="tag off">Inactive</span>`}
+                <span class="manage">Manage</span>
+              </summary>
+              ${u.id === state.user.id ? html`<p class="small muted">Change your own password from My account.</p>` : html`
+              <form class="field" data-reset="${u.id}">
+                <span class="label">New password for ${u.name}</span>
+                <div class="row-2"><input class="input" name="password" minlength="8" value="${genPw()}" autocomplete="off"><button class="btn secondary" type="submit">Reset password</button></div>
+                <span class="hint">They'll be signed out and need this password to log in.</span>
+              </form>
+              ${u.lead_count ? html`<form class="field" data-move="${u.id}">
+                <span class="label">Move all ${plural(u.lead_count, 'lead')} to</span>
+                <div class="row-2"><select class="input" name="to">${active.filter((x) => x.id !== u.id).map((x) => html`<option value="${x.id}">${x.name}</option>`)}</select><button class="btn secondary" type="submit">Move leads</button></div>
+              </form>` : ''}
+              <div class="field btn-row">
+                <button class="btn ${u.active ? 'danger' : 'secondary'}" type="button" data-toggle="${u.id}" data-active="${u.active ? '1' : ''}">${u.active ? 'Deactivate' : 'Activate'}</button>
+                <button class="btn secondary" type="button" data-role="${u.id}" data-is-admin="${u.role === 'admin' ? '1' : ''}">${u.role === 'admin' ? 'Make salesperson' : 'Make admin'}</button>
+              </div>
+              ${u.active ? html`<span class="hint">Deactivating signs them out at once. Their leads stay; move them to someone else.</span>` : ''}`}
+            </details>
+          </li>`)}
+        </ul>`,
+    });
+
+    const refreshMeta = async () => { state.meta = await api('GET', '/meta'); };
+
+    on('#add-user', 'submit', async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      const d = formData(form);
+      if (!d.name || !d.username || !d.password) return showError(form, new Error('Fill in name, username and password.'));
+      try {
+        await api('POST', '/users', d);
+        await refreshMeta();
+        viewTeam(`${d.name} added. Send them these login details: username ${d.username}, password ${d.password}. Open this app's address on their phone to log in.`);
+      } catch (err) { showError(form, err); }
+    });
+    on('[data-reset]', 'submit', async (e) => {
+      e.preventDefault();
+      const pw = e.target.elements.password.value.trim();
+      try {
+        await api('PATCH', `/users/${e.target.dataset.reset}`, { password: pw });
+        toast(`Password reset to ${pw}`);
+      } catch (err) { toast(err.message); }
+    });
+    on('[data-move]', 'submit', async (e) => {
+      e.preventDefault();
+      const to = e.target.elements.to;
+      if (!to.value) return;
+      if (!confirm(`Move all leads to ${to.options[to.selectedIndex].text}?`)) return;
+      try {
+        const r = await api('POST', `/users/${e.target.dataset.move}/reassign`, { to_user_id: Number(to.value) });
+        toast(`${plural(r.moved, 'lead')} moved`);
+        viewTeam();
+      } catch (err) { toast(err.message); }
+    });
+    on('[data-toggle]', 'click', async (e) => {
+      const b = e.currentTarget;
+      const activate = !b.dataset.active;
+      if (!activate && !confirm('Deactivate this person? They will be signed out immediately.')) return;
+      try {
+        await api('PATCH', `/users/${b.dataset.toggle}`, { active: activate });
+        await refreshMeta();
+        toast(activate ? 'Activated' : 'Deactivated');
+        viewTeam();
+      } catch (err) { toast(err.message); }
+    });
+    on('[data-role]', 'click', async (e) => {
+      const b = e.currentTarget;
+      const toAdmin = !b.dataset.isAdmin;
+      if (toAdmin && !confirm('Make this person an admin? Admins can see every lead and manage the team.')) return;
+      try {
+        await api('PATCH', `/users/${b.dataset.role}`, { role: toAdmin ? 'admin' : 'sales' });
+        await refreshMeta();
+        toast('Access updated');
+        viewTeam();
+      } catch (err) { toast(err.message); }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Me
+  // ------------------------------------------------------------------
+  function viewMe() {
+    const u = state.user;
+    shell({
+      title: 'My account',
+      tab: isAdmin() ? 'team' : 'me',
+      back: isAdmin() ? '/team' : '',
+      body: html`
+        <div class="lead-head">
+          <h2>${u.name}</h2>
+          <p class="where">Username: ${u.username}. ${u.role === 'admin' ? 'Admin: you can see every lead.' : 'You see only the leads you added or were given.'}</p>
+        </div>
+        ${isAdmin() ? html`<h2 class="section-head"><span>Data</span></h2>
+          <div class="detail-actions">
+            <a class="btn secondary" href="/api/export/leads.csv${ownerFilter() ? `?owner=${ownerFilter()}` : ''}" download>Download leads (Excel CSV)</a>
+            <a class="btn secondary" href="/api/backup" download>Download full backup</a>
+          </div>
+          <p class="pad small muted">Download a backup every week and keep it somewhere safe, like Google Drive.</p>` : ''}
+        <details class="panel"><summary>Change password</summary><div class="inner">
+          <form id="pw" novalidate>
+            ${field('Current password', html`<input class="input" type="password" name="current" autocomplete="current-password" required>`)}
+            ${field('New password', html`<input class="input" type="password" name="next" autocomplete="new-password" minlength="8" required>`, { hint: 'At least 8 characters.' })}
+            <div class="field"><button class="btn" type="submit">Change password</button></div>
+          </form>
+        </div></details>
+        <details class="panel"><summary>Put Rite CRM on your home screen</summary><div class="inner small">
+          <p><strong>Android (Chrome):</strong> tap the ⋮ menu, then "Add to Home screen" or "Install app".</p>
+          <p><strong>iPhone (Safari):</strong> tap the Share button, then "Add to Home Screen".</p>
+        </div></details>
+        <div class="detail-actions"><button class="btn danger" type="button" id="logout">Log out</button></div>`,
+    });
+    on('#pw', 'submit', async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      const d = formData(form);
+      try {
+        await api('POST', '/me/password', d);
+        form.reset();
+        toast('Password changed. Other devices are signed out.');
+      } catch (err) { showError(form, err); }
+    });
+    on('#logout', 'click', async () => {
+      try { await api('POST', '/logout'); } catch { /* ignore */ }
+      state.user = null;
+      // Don't leave this person's half-typed entries on a shared phone.
+      Object.keys(localStorage).filter((k) => k.startsWith('rite.')).forEach((k) => localStorage.removeItem(k));
+      renderLogin();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Router
+  // ------------------------------------------------------------------
+  const routes = [
+    [/^\/$/, viewDashboard, 'Home', 'home'],
+    [/^\/leads$/, viewLeads, 'Leads', 'leads'],
+    [/^\/leads\/new$/, viewLeadForm, 'New lead', 'add'],
+    [/^\/leads\/(\d+)$/, viewLead, 'Lead', 'leads'],
+    [/^\/leads\/(\d+)\/edit$/, viewLeadForm, 'Edit lead', 'leads'],
+    [/^\/leads\/(\d+)\/log$/, viewLog, 'Log visit or call', 'leads'],
+    [/^\/plan$/, viewPlan, 'Plan', 'plan'],
+    [/^\/team$/, viewTeam, 'Team', 'team'],
+    [/^\/me$/, viewMe, 'My account', 'me'],
+  ];
+
+  async function route() {
+    if (!state.user) return;
+    state.navToken++;
+    state.navCount++;
+    const { path, params } = parseHash();
+    for (const [re, view, title, tab] of routes) {
+      const m = path.match(re);
+      if (!m) continue;
+      try {
+        await view(params, m[1]);
+      } catch (err) {
+        if (err.status !== 401) errorView(title, err, tab);
+      }
+      return;
+    }
+    go('/', { replace: true });
+  }
+
+  async function boot() {
+    try {
+      const me = await api('GET', '/me');
+      state.user = me.user;
+      state.config = me.config;
+      state.meta = await api('GET', '/meta');
+    } catch (err) {
+      if (err.status === 401 || !state.user) {
+        if (err.status !== 401) {
+          $app.className = 'boot';
+          $app.textContent = err.message;
+          return;
+        }
+        return; // renderLogin already shown by api()
+      }
+    }
+    route();
+  }
+
+  window.addEventListener('hashchange', route);
+  // Keep "today" right if the app stays open past midnight or is reopened later.
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState !== 'visible' || !state.user) return;
+    try {
+      const me = await api('GET', '/me');
+      const dayChanged = me.config.today !== state.config.today;
+      state.config = me.config;
+      if (dayChanged || parseHash().path === '/') route();
+    } catch { /* offline: keep what is on screen */ }
+  });
+
+  boot();
+})();

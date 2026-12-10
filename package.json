@@ -1,0 +1,20 @@
+{
+  "name": "rite-crm",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Internal field-sales CRM: log shop visits, track follow-ups, call from the app.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "seed": "node scripts/seed.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.2.0"
+  }
+}

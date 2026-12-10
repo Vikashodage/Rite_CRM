@@ -1,0 +1,99 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const Database = require('better-sqlite3');
+
+const MIGRATIONS = [
+  // v1: initial schema
+  `
+  CREATE TABLE users (
+    id            INTEGER PRIMARY KEY,
+    name          TEXT NOT NULL,
+    username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    mobile        TEXT,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL CHECK (role IN ('admin', 'sales')),
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL
+  );
+
+  CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX sessions_user ON sessions(user_id);
+
+  CREATE TABLE leads (
+    id                 INTEGER PRIMARY KEY,
+    owner_id           INTEGER NOT NULL REFERENCES users(id),
+    business_name      TEXT NOT NULL,
+    business_type      TEXT,
+    status             TEXT NOT NULL DEFAULT 'new'
+                       CHECK (status IN ('new', 'interested', 'converted', 'not_interested')),
+    city               TEXT,
+    area               TEXT,
+    address            TEXT,
+    latitude           REAL,
+    longitude          REAL,
+    owner_name         TEXT,
+    owner_mobile       TEXT,
+    manager_name       TEXT,
+    manager_mobile     TEXT,
+    staff_name         TEXT,
+    staff_mobile       TEXT,
+    next_followup_date TEXT,
+    next_followup_type TEXT CHECK (next_followup_type IN ('visit', 'call')),
+    next_followup_note TEXT,
+    last_contact_date  TEXT,
+    created_by         INTEGER REFERENCES users(id),
+    created_date       TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+  );
+  CREATE INDEX leads_owner ON leads(owner_id);
+  CREATE INDEX leads_followup ON leads(next_followup_date);
+  CREATE INDEX leads_created ON leads(created_date);
+
+  CREATE TABLE interactions (
+    id                 INTEGER PRIMARY KEY,
+    lead_id            INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    user_id            INTEGER NOT NULL REFERENCES users(id),
+    kind               TEXT NOT NULL CHECK (kind IN ('visit', 'call', 'note')),
+    date               TEXT NOT NULL,
+    met_with           TEXT,
+    met_name           TEXT,
+    comment            TEXT,
+    status_after       TEXT,
+    next_followup_date TEXT,
+    next_followup_type TEXT,
+    next_followup_note TEXT,
+    latitude           REAL,
+    longitude          REAL,
+    created_at         TEXT NOT NULL
+  );
+  CREATE INDEX interactions_lead ON interactions(lead_id);
+  CREATE INDEX interactions_user_date ON interactions(user_id, date);
+  `,
+];
+
+function openDb(file) {
+  if (file !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+  const db = new Database(file);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+
+  const current = db.pragma('user_version', { simple: true });
+  for (let v = current; v < MIGRATIONS.length; v++) {
+    db.transaction(() => {
+      db.exec(MIGRATIONS[v]);
+      db.pragma(`user_version = ${v + 1}`);
+    })();
+  }
+  return db;
+}
+
+module.exports = { openDb };

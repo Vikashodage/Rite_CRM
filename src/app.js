@@ -1,0 +1,820 @@
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const express = require('express');
+const {
+  hashPassword,
+  verifyPassword,
+  checkPasswordStrength,
+  createAuth,
+  requireUser,
+  requireAdmin,
+  createLoginLimiter,
+} = require('./auth');
+const U = require('./util');
+const { HttpError, str } = U;
+
+const STATUSES = ['new', 'interested', 'converted', 'not_interested'];
+const CLOSED = ['converted', 'not_interested'];
+const MET_WITH = ['owner', 'manager', 'staff', 'other'];
+const FOLLOWUP_TYPES = ['visit', 'call'];
+const DEFAULT_BUSINESS_TYPES = [
+  'Retail shop',
+  'Wholesaler',
+  'Distributor',
+  'Kirana / grocery',
+  'Medical / pharmacy',
+  'Restaurant / hotel',
+  'Hardware',
+  'Electronics',
+  'Clothing / textiles',
+  'Salon / beauty',
+  'Office / company',
+  'Other',
+];
+
+const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.status, l.city, l.area,
+  l.address, l.latitude, l.longitude, l.owner_name, l.owner_mobile, l.manager_name,
+  l.manager_mobile, l.staff_name, l.staff_mobile, l.next_followup_date, l.next_followup_type,
+  l.next_followup_note, l.last_contact_date, l.created_date, l.created_at, l.updated_at,
+  u.name AS salesperson`;
+
+const LAST_COMMENT = `(SELECT i.comment FROM interactions i
+  WHERE i.lead_id = l.id AND i.comment IS NOT NULL AND i.kind != 'note'
+  ORDER BY i.date DESC, i.id DESC LIMIT 1) AS last_comment`;
+
+function createApp({ db, publicDir = path.join(__dirname, '..', 'public') }) {
+  const app = express();
+  const auth = createAuth(db);
+  const limiter = createLoginLimiter();
+
+  if (process.env.NODE_ENV === 'production' || process.env.TRUST_PROXY) app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  // ---------- security headers ----------
+  app.use((req, res, next) => {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; " +
+        "font-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'"
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=()');
+    next();
+  });
+
+  app.use(
+    express.static(publicDir, {
+      index: 'index.html',
+      setHeaders(res, file) {
+        // App code revalidates on every load so updates reach phones immediately.
+        if (/\.(woff2|png)$/.test(file)) res.setHeader('Cache-Control', 'public, max-age=2592000');
+        else res.setHeader('Cache-Control', 'no-cache');
+      },
+    })
+  );
+
+  const api = express.Router();
+  app.use('/api', api);
+  api.use(express.json({ limit: '100kb' }));
+  api.use(auth.loadUser);
+
+  // Requests that change data must come from our own page (blocks cross-site form posts).
+  api.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.get('X-Requested-With') !== 'rite-crm') {
+      return next(new HttpError(403, 'Request blocked.'));
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  // ---------- prepared statements ----------
+  const q = {
+    userByUsername: db.prepare('SELECT * FROM users WHERE username = ?'),
+    userById: db.prepare('SELECT * FROM users WHERE id = ?'),
+    leadById: db.prepare(
+      `SELECT ${LEAD_COLS}, ${LAST_COMMENT} FROM leads l JOIN users u ON u.id = l.owner_id WHERE l.id = ?`
+    ),
+    interactions: db.prepare(`
+      SELECT i.*, u.name AS user_name FROM interactions i JOIN users u ON u.id = i.user_id
+      WHERE i.lead_id = ? ORDER BY i.date DESC, i.id DESC`),
+    insertInteraction: db.prepare(`
+      INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after,
+        next_followup_date, next_followup_type, next_followup_note, latitude, longitude, created_at)
+      VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after,
+        @next_followup_date, @next_followup_type, @next_followup_note, @latitude, @longitude, @created_at)`),
+  };
+
+  // ---------- access scope ----------
+  // Salespeople only ever see their own leads. The admin sees everyone's,
+  // optionally narrowed to one salesperson with ?owner=<id>.
+  function ownerFilter(req) {
+    if (req.user.role !== 'admin') return req.user.id;
+    const o = Number(req.query.owner);
+    return Number.isInteger(o) && o > 0 ? o : null;
+  }
+
+  function leadScope(req) {
+    const owner = ownerFilter(req);
+    return owner ? { sql: 'l.owner_id = ?', params: [owner] } : { sql: '1 = 1', params: [] };
+  }
+
+  function getLeadOr404(req, id) {
+    const lead = q.leadById.get(Number(id));
+    if (!lead || (req.user.role !== 'admin' && lead.owner_id !== req.user.id)) {
+      // Same answer for "doesn't exist" and "not yours", so ids can't be probed.
+      throw new HttpError(404, 'Lead not found.');
+    }
+    return lead;
+  }
+
+  // ---------- input parsing ----------
+  function num(v, min, max) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < min || n > max) throw new HttpError(400, 'Invalid location.');
+    return n;
+  }
+
+  function phone(v, label) {
+    const p = U.normalizePhone(v);
+    if (!U.validPhone(p)) throw new HttpError(400, `${label} doesn't look like a phone number.`);
+    return p;
+  }
+
+  function parseLead(body, { partial }) {
+    const out = {};
+    const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
+    const set = (k, fn) => {
+      if (!partial || has(k)) out[k] = fn(body[k]);
+    };
+    set('business_name', (v) => str(v, 150));
+    set('business_type', (v) => str(v, 80));
+    set('status', (v) => {
+      const s = v == null || v === '' ? 'new' : String(v);
+      if (!STATUSES.includes(s)) throw new HttpError(400, 'Unknown status.');
+      return s;
+    });
+    set('city', (v) => str(v, 80));
+    set('area', (v) => str(v, 120));
+    set('address', (v) => str(v, 300));
+    set('latitude', (v) => num(v, -90, 90));
+    set('longitude', (v) => num(v, -180, 180));
+    set('owner_name', (v) => str(v, 100));
+    set('owner_mobile', (v) => phone(v, 'Owner mobile'));
+    set('manager_name', (v) => str(v, 100));
+    set('manager_mobile', (v) => phone(v, 'Manager mobile'));
+    set('staff_name', (v) => str(v, 100));
+    set('staff_mobile', (v) => phone(v, 'Staff mobile'));
+    if (!partial || has('business_name')) {
+      if (!out.business_name) throw new HttpError(400, 'Business name is required.');
+    }
+    return out;
+  }
+
+  function parseFollowup(body, today) {
+    const date = body.next_followup_date || null;
+    if (!date) return { next_followup_date: null, next_followup_type: null, next_followup_note: null };
+    if (!U.isDate(date)) throw new HttpError(400, 'Next follow-up date is not a valid date.');
+    if (date < today) throw new HttpError(400, 'Next follow-up date is in the past.');
+    const type = body.next_followup_type || 'visit';
+    if (!FOLLOWUP_TYPES.includes(type)) throw new HttpError(400, 'Follow-up must be a visit or a call.');
+    return {
+      next_followup_date: date,
+      next_followup_type: type,
+      next_followup_note: str(body.next_followup_note, 300),
+    };
+  }
+
+  function parseInteraction(body, today) {
+    const kind = body.kind || 'visit';
+    if (!['visit', 'call'].includes(kind)) throw new HttpError(400, 'Log a visit or a call.');
+    const date = body.date || today;
+    if (!U.isDate(date)) throw new HttpError(400, 'Visit date is not a valid date.');
+    if (date > today) throw new HttpError(400, "You can't log a visit in the future.");
+    const met_with = body.met_with || null;
+    if (met_with && !MET_WITH.includes(met_with)) throw new HttpError(400, 'Unknown contact person.');
+    const comment = str(body.comment, 2000);
+    if (!comment) throw new HttpError(400, 'Write what they said.');
+    let status_after = null;
+    if (body.status) {
+      if (!STATUSES.includes(body.status)) throw new HttpError(400, 'Unknown status.');
+      status_after = body.status;
+    }
+    const fu = parseFollowup(body, today);
+    return {
+      kind,
+      date,
+      met_with,
+      met_name: str(body.met_name, 100),
+      comment,
+      status_after,
+      ...fu,
+      latitude: num(body.latitude, -90, 90),
+      longitude: num(body.longitude, -180, 180),
+    };
+  }
+
+  function recordInteraction(lead, userId, it) {
+    q.insertInteraction.run({ lead_id: lead.id, user_id: userId, created_at: U.nowIso(), ...it });
+    const lastContact =
+      it.kind === 'note' || (lead.last_contact_date && lead.last_contact_date > it.date)
+        ? lead.last_contact_date
+        : it.date;
+    db.prepare(
+      `UPDATE leads SET next_followup_date = ?, next_followup_type = ?, next_followup_note = ?,
+        last_contact_date = ?, status = COALESCE(?, status), updated_at = ? WHERE id = ?`
+    ).run(
+      it.next_followup_date,
+      it.next_followup_type,
+      it.next_followup_note,
+      lastContact,
+      it.status_after,
+      U.nowIso(),
+      lead.id
+    );
+  }
+
+  function requireOnePhone(lead) {
+    if (!lead.owner_mobile && !lead.manager_mobile && !lead.staff_mobile) {
+      throw new HttpError(400, 'Add at least one mobile number.');
+    }
+  }
+
+  function activeUserOr400(id) {
+    const u = q.userById.get(Number(id));
+    if (!u || !u.active) throw new HttpError(400, 'Choose an active team member.');
+    return u;
+  }
+
+  const publicUser = (u) => ({
+    id: u.id,
+    name: u.name,
+    username: u.username,
+    mobile: u.mobile,
+    role: u.role,
+    active: !!u.active,
+    created_at: u.created_at,
+  });
+
+  // =========================================================
+  // Auth
+  // =========================================================
+  api.post('/login', async (req, res) => {
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+    limiter.check(req, username);
+    const user = q.userByUsername.get(username);
+    const ok = user && user.active && (await verifyPassword(password, user.password_hash));
+    if (!ok) {
+      limiter.fail(req, username);
+      throw new HttpError(401, 'Wrong username or password.');
+    }
+    limiter.clear(req, username);
+    auth.startSession(req, res, user.id);
+    res.json({ user: publicUser(user) });
+  });
+
+  api.post('/logout', (req, res) => {
+    auth.endSession(req, res);
+    res.json({ ok: true });
+  });
+
+  api.get('/me', requireUser, (req, res) => {
+    res.json({
+      user: req.user,
+      config: { today: U.today(), timezone: U.TZ, country_code: U.COUNTRY_CODE },
+    });
+  });
+
+  api.post('/me/password', requireUser, async (req, res) => {
+    const { current, next } = req.body || {};
+    const user = q.userById.get(req.user.id);
+    if (!(await verifyPassword(String(current || ''), user.password_hash))) {
+      throw new HttpError(400, 'Current password is wrong.');
+    }
+    checkPasswordStrength(next);
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(next), user.id);
+    // Sign out other devices.
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    auth.startSession(req, res, user.id);
+    res.json({ ok: true });
+  });
+
+  // =========================================================
+  // Meta: dropdown values
+  // =========================================================
+  api.get('/meta', requireUser, (req, res) => {
+    const scope = leadScope(req);
+    const types = db
+      .prepare(
+        `SELECT DISTINCT business_type AS v FROM leads l WHERE business_type IS NOT NULL AND ${scope.sql}`
+      )
+      .all(...scope.params)
+      .map((r) => r.v);
+    const cities = db
+      .prepare(
+        `SELECT city AS v, COUNT(*) AS n FROM leads l WHERE city IS NOT NULL AND ${scope.sql}
+         GROUP BY city COLLATE NOCASE ORDER BY n DESC LIMIT 200`
+      )
+      .all(...scope.params)
+      .map((r) => r.v);
+    const areas = db
+      .prepare(
+        `SELECT area AS v, COUNT(*) AS n FROM leads l WHERE area IS NOT NULL AND ${scope.sql}
+         GROUP BY area COLLATE NOCASE ORDER BY n DESC LIMIT 300`
+      )
+      .all(...scope.params)
+      .map((r) => r.v);
+    const out = {
+      statuses: STATUSES,
+      business_types: [...new Set([...DEFAULT_BUSINESS_TYPES, ...types])],
+      cities,
+      areas,
+    };
+    if (req.user.role === 'admin') {
+      out.users = db
+        .prepare('SELECT id, name, role, active FROM users ORDER BY active DESC, name COLLATE NOCASE')
+        .all()
+        .map((u) => ({ ...u, active: !!u.active }));
+    }
+    res.json(out);
+  });
+
+  // =========================================================
+  // Leads
+  // =========================================================
+  api.get('/leads', requireUser, (req, res) => {
+    const today = U.today();
+    const scope = leadScope(req);
+    const where = [scope.sql];
+    const params = [...scope.params];
+
+    const search = String(req.query.q || '').trim();
+    if (search) {
+      const like = `%${search.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+      const fields = ['business_name', 'owner_name', 'manager_name', 'staff_name', 'city', 'area', 'business_type'];
+      const conds = fields.map((f) => `l.${f} LIKE ? ESCAPE '\\'`);
+      params.push(...fields.map(() => like));
+      const digits = search.replace(/\D/g, '');
+      if (digits.length >= 4) {
+        for (const f of ['owner_mobile', 'manager_mobile', 'staff_mobile']) {
+          conds.push(`l.${f} LIKE ?`);
+          params.push(`%${digits}%`);
+        }
+      }
+      where.push(`(${conds.join(' OR ')})`);
+    }
+    if (STATUSES.includes(req.query.status)) {
+      where.push('l.status = ?');
+      params.push(req.query.status);
+    } else if (req.query.status === 'open') {
+      where.push(`l.status NOT IN ('converted', 'not_interested')`);
+    }
+    if (req.query.city) {
+      where.push('l.city = ? COLLATE NOCASE');
+      params.push(String(req.query.city));
+    }
+    if (req.query.type) {
+      where.push('l.business_type = ? COLLATE NOCASE');
+      params.push(String(req.query.type));
+    }
+    const due = req.query.due;
+    if (due === 'overdue') {
+      where.push('l.next_followup_date < ?');
+      params.push(today);
+    } else if (due === 'today') {
+      where.push('l.next_followup_date = ?');
+      params.push(today);
+    } else if (due === 'tomorrow') {
+      where.push('l.next_followup_date = ?');
+      params.push(U.addDays(today, 1));
+    } else if (due === 'week') {
+      where.push('l.next_followup_date BETWEEN ? AND ?');
+      params.push(today, U.addDays(today, 6));
+    } else if (due === 'none') {
+      where.push('l.next_followup_date IS NULL');
+    }
+
+    const sorts = {
+      recent: 'l.updated_at DESC',
+      followup: 'l.next_followup_date IS NULL, l.next_followup_date ASC, l.business_name COLLATE NOCASE',
+      name: 'l.business_name COLLATE NOCASE ASC',
+      created: 'l.created_at DESC',
+    };
+    const order = sorts[req.query.sort] || sorts.recent;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    const offset = Math.max(Number(req.query.offset) || 0, 0);
+
+    const base = `FROM leads l JOIN users u ON u.id = l.owner_id WHERE ${where.join(' AND ')}`;
+    const total = db.prepare(`SELECT COUNT(*) AS n ${base}`).get(...params).n;
+    const rows = db
+      .prepare(`SELECT ${LEAD_COLS}, ${LAST_COMMENT} ${base} ORDER BY ${order} LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset);
+    res.json({ total, leads: rows, today });
+  });
+
+  // Tells a salesperson if a number is already in the system. Details are only
+  // shown for their own leads; for someone else's lead they just get a warning.
+  api.get('/leads/duplicates', requireUser, (req, res) => {
+    const keys = String(req.query.phones || '')
+      .split(',')
+      .map((p) => U.phoneKey(U.normalizePhone(p)))
+      .filter(Boolean)
+      .slice(0, 5);
+    const exclude = Number(req.query.exclude) || 0;
+    if (!keys.length) return res.json({ mine: [], others: 0 });
+    const marks = keys.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT l.id, l.business_name, l.area, l.city, l.owner_id, u.name AS salesperson
+         FROM leads l JOIN users u ON u.id = l.owner_id
+         WHERE l.id != ? AND (
+           substr(replace(l.owner_mobile, '+', ''), -10) IN (${marks}) OR
+           substr(replace(l.manager_mobile, '+', ''), -10) IN (${marks}) OR
+           substr(replace(l.staff_mobile, '+', ''), -10) IN (${marks}))`
+      )
+      .all(exclude, ...keys, ...keys, ...keys);
+    if (req.user.role === 'admin') return res.json({ mine: rows, others: 0 });
+    const mine = rows.filter((r) => r.owner_id === req.user.id);
+    res.json({
+      mine: mine.map(({ id, business_name, area, city }) => ({ id, business_name, area, city })),
+      others: rows.length - mine.length,
+    });
+  });
+
+  api.post('/leads', requireUser, (req, res) => {
+    const today = U.today();
+    const body = req.body || {};
+    const lead = parseLead(body, { partial: false });
+    requireOnePhone(lead);
+    let ownerId = req.user.id;
+    if (req.user.role === 'admin' && body.owner_id) ownerId = activeUserOr400(body.owner_id).id;
+    const visit = body.visit ? parseInteraction(body.visit, today) : null;
+
+    const id = db.transaction(() => {
+      const now = U.nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO leads (owner_id, business_name, business_type, status, city, area, address,
+            latitude, longitude, owner_name, owner_mobile, manager_name, manager_mobile, staff_name,
+            staff_mobile, created_by, created_date, created_at, updated_at)
+           VALUES (@owner_id, @business_name, @business_type, @status, @city, @area, @address,
+            @latitude, @longitude, @owner_name, @owner_mobile, @manager_name, @manager_mobile,
+            @staff_name, @staff_mobile, @created_by, @created_date, @now, @now)`
+        )
+        .run({ ...lead, owner_id: ownerId, created_by: req.user.id, created_date: today, now });
+      const newLead = q.leadById.get(info.lastInsertRowid);
+      if (visit) recordInteraction(newLead, req.user.id, visit);
+      return newLead.id;
+    })();
+    res.status(201).json({ lead: q.leadById.get(id) });
+  });
+
+  api.get('/leads/:id', requireUser, (req, res) => {
+    const lead = getLeadOr404(req, req.params.id);
+    res.json({ lead, interactions: q.interactions.all(lead.id), today: U.today() });
+  });
+
+  api.patch('/leads/:id', requireUser, (req, res) => {
+    const lead = getLeadOr404(req, req.params.id);
+    const body = req.body || {};
+    const changes = parseLead(body, { partial: true });
+    if (body.owner_id !== undefined) {
+      if (req.user.role !== 'admin') throw new HttpError(403, 'Only the admin can reassign leads.');
+      changes.owner_id = activeUserOr400(body.owner_id).id;
+    }
+    requireOnePhone({ ...lead, ...changes });
+    const keys = Object.keys(changes);
+    if (keys.length) {
+      db.prepare(
+        `UPDATE leads SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @updated_at WHERE id = @id`
+      ).run({ ...changes, updated_at: U.nowIso(), id: lead.id });
+    }
+    res.json({ lead: q.leadById.get(lead.id) });
+  });
+
+  api.delete('/leads/:id', requireAdmin, (req, res) => {
+    const lead = getLeadOr404(req, req.params.id);
+    db.prepare('DELETE FROM leads WHERE id = ?').run(lead.id);
+    res.json({ ok: true });
+  });
+
+  api.post('/leads/:id/interactions', requireUser, (req, res) => {
+    const today = U.today();
+    const lead = getLeadOr404(req, req.params.id);
+    const it = parseInteraction(req.body || {}, today);
+    db.transaction(() => recordInteraction(lead, req.user.id, it))();
+    res.status(201).json({ lead: q.leadById.get(lead.id), interactions: q.interactions.all(lead.id) });
+  });
+
+  // Move or clear the next follow-up without logging a visit. Kept in history as a note.
+  api.post('/leads/:id/followup', requireUser, (req, res) => {
+    const today = U.today();
+    const lead = getLeadOr404(req, req.params.id);
+    const fu = parseFollowup(req.body || {}, today);
+    const reason = str(req.body?.reason, 300);
+    const from = lead.next_followup_date ? `from ${U.prettyDate(lead.next_followup_date)} ` : '';
+    const comment = fu.next_followup_date
+      ? `Follow-up moved ${from}to ${U.prettyDate(fu.next_followup_date)}${reason ? ': ' + reason : ''}`
+      : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
+    db.transaction(() =>
+      recordInteraction(lead, req.user.id, {
+        kind: 'note',
+        date: today,
+        met_with: null,
+        met_name: null,
+        comment,
+        status_after: null,
+        ...fu,
+        latitude: null,
+        longitude: null,
+      })
+    )();
+    res.json({ lead: q.leadById.get(lead.id), interactions: q.interactions.all(lead.id) });
+  });
+
+  // =========================================================
+  // Dashboard & plan
+  // =========================================================
+  function followupList(scope, cond, params) {
+    return db
+      .prepare(
+        `SELECT ${LEAD_COLS}, ${LAST_COMMENT} FROM leads l JOIN users u ON u.id = l.owner_id
+         WHERE ${scope.sql} AND ${cond}
+         ORDER BY l.next_followup_date, l.next_followup_type DESC, l.business_name COLLATE NOCASE`
+      )
+      .all(...scope.params, ...params);
+  }
+
+  function activityFor(userId, today) {
+    const byUser = userId ? 'AND i.user_id = ?' : '';
+    const uParams = userId ? [userId] : [];
+    const count = (kind, from) =>
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM interactions i WHERE i.kind = ? AND i.date >= ? AND i.date <= ? ${byUser}`)
+        .get(kind, from, today, ...uParams).n;
+    const newLeads = (from) =>
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM leads l WHERE l.created_date >= ? AND l.created_date <= ? ${
+            userId ? 'AND l.created_by = ?' : ''
+          }`
+        )
+        .get(from, today, ...uParams).n;
+    const week = U.weekStart(today);
+    const month = U.monthStart(today);
+    return {
+      today: { visits: count('visit', today), calls: count('call', today), new_leads: newLeads(today) },
+      week: { visits: count('visit', week), calls: count('call', week), new_leads: newLeads(week) },
+      month: { visits: count('visit', month), calls: count('call', month), new_leads: newLeads(month) },
+    };
+  }
+
+  api.get('/dashboard', requireUser, (req, res) => {
+    const today = U.today();
+    const tomorrow = U.addDays(today, 1);
+    const scope = leadScope(req);
+    const owner = ownerFilter(req);
+
+    const overdue = followupList(scope, 'l.next_followup_date < ?', [today]);
+    const dueToday = followupList(scope, 'l.next_followup_date = ?', [today]);
+    const dueTomorrow = followupList(scope, 'l.next_followup_date = ?', [tomorrow]);
+    const nextDays = db
+      .prepare(
+        `SELECT l.next_followup_date AS date, COUNT(*) AS n FROM leads l
+         WHERE ${scope.sql} AND l.next_followup_date BETWEEN ? AND ?
+         GROUP BY l.next_followup_date ORDER BY l.next_followup_date`
+      )
+      .all(...scope.params, U.addDays(today, 2), U.addDays(today, 7));
+    const totals = db
+      .prepare(
+        `SELECT COUNT(*) AS leads,
+           SUM(l.status = 'converted') AS converted,
+           SUM(l.status = 'interested') AS interested
+         FROM leads l WHERE ${scope.sql}`
+      )
+      .get(...scope.params);
+
+    const out = {
+      today,
+      tomorrow,
+      overdue,
+      due_today: dueToday,
+      due_tomorrow: dueTomorrow,
+      next_days: nextDays,
+      activity: activityFor(owner, today),
+      totals: {
+        leads: totals.leads || 0,
+        converted: totals.converted || 0,
+        interested: totals.interested || 0,
+      },
+    };
+
+    if (req.user.role === 'admin') {
+      const week = U.weekStart(today);
+      out.team = db
+        .prepare(
+          `SELECT u.id, u.name, u.role,
+            (SELECT COUNT(*) FROM interactions i WHERE i.user_id = u.id AND i.kind = 'visit' AND i.date = @today) AS visits_today,
+            (SELECT COUNT(*) FROM interactions i WHERE i.user_id = u.id AND i.kind = 'call' AND i.date = @today) AS calls_today,
+            (SELECT COUNT(*) FROM leads l WHERE l.created_by = u.id AND l.created_date = @today) AS new_today,
+            (SELECT COUNT(*) FROM interactions i WHERE i.user_id = u.id AND i.kind = 'visit' AND i.date >= @week AND i.date <= @today) AS visits_week,
+            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.next_followup_date = @today) AS due_today,
+            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.next_followup_date < @today) AS overdue,
+            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id) AS leads,
+            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.status = 'converted') AS converted
+           FROM users u WHERE u.active = 1
+           ORDER BY u.role = 'admin', u.name COLLATE NOCASE`
+        )
+        .all({ today, week });
+    }
+    res.json(out);
+  });
+
+  api.get('/plan', requireUser, (req, res) => {
+    const today = U.today();
+    const from = U.isDate(req.query.from) ? req.query.from : today;
+    const days = Math.min(Math.max(Number(req.query.days) || 14, 1), 62);
+    const to = U.addDays(from, days - 1);
+    const scope = leadScope(req);
+    const items = followupList(scope, 'l.next_followup_date BETWEEN ? AND ?', [from, to]);
+    const overdue = from <= today ? followupList(scope, 'l.next_followup_date < ?', [today]) : [];
+    const byDate = [];
+    for (let i = 0; i < days; i++) {
+      const date = U.addDays(from, i);
+      byDate.push({ date, items: items.filter((l) => l.next_followup_date === date) });
+    }
+    res.json({ today, from, to, overdue, days: byDate });
+  });
+
+  // =========================================================
+  // Team (admin)
+  // =========================================================
+  api.get('/users', requireAdmin, (req, res) => {
+    const users = db
+      .prepare(
+        `SELECT u.*, (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id) AS lead_count
+         FROM users u ORDER BY u.active DESC, u.role = 'admin' DESC, u.name COLLATE NOCASE`
+      )
+      .all();
+    res.json({ users: users.map((u) => ({ ...publicUser(u), lead_count: u.lead_count })) });
+  });
+
+  api.post('/users', requireAdmin, async (req, res) => {
+    const b = req.body || {};
+    const name = str(b.name, 100);
+    const username = str(b.username, 40);
+    if (!name) throw new HttpError(400, 'Name is required.');
+    if (!username || !/^[a-zA-Z0-9._-]{3,40}$/.test(username)) {
+      throw new HttpError(400, 'Username: 3–40 letters, numbers, dots, dashes or underscores.');
+    }
+    if (q.userByUsername.get(username)) throw new HttpError(400, 'That username is taken.');
+    const role = b.role === 'admin' ? 'admin' : 'sales';
+    checkPasswordStrength(b.password);
+    const mobile = phone(b.mobile, 'Mobile');
+    const info = db
+      .prepare(
+        'INSERT INTO users (name, username, mobile, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)'
+      )
+      .run(name, username, mobile, await hashPassword(b.password), role, U.nowIso());
+    res.status(201).json({ user: publicUser(q.userById.get(info.lastInsertRowid)) });
+  });
+
+  api.patch('/users/:id', requireAdmin, async (req, res) => {
+    const user = q.userById.get(Number(req.params.id));
+    if (!user) throw new HttpError(404, 'User not found.');
+    const b = req.body || {};
+    const changes = {};
+    if (b.name !== undefined) {
+      changes.name = str(b.name, 100);
+      if (!changes.name) throw new HttpError(400, 'Name is required.');
+    }
+    if (b.mobile !== undefined) changes.mobile = phone(b.mobile, 'Mobile');
+    if (b.role !== undefined) changes.role = b.role === 'admin' ? 'admin' : 'sales';
+    if (b.active !== undefined) changes.active = b.active ? 1 : 0;
+    if (b.password !== undefined) {
+      checkPasswordStrength(b.password);
+      changes.password_hash = await hashPassword(b.password);
+    }
+    const isSelf = user.id === req.user.id;
+    if (isSelf && (changes.active === 0 || changes.role === 'sales')) {
+      throw new HttpError(400, "You can't deactivate or demote your own account.");
+    }
+    const keys = Object.keys(changes);
+    if (keys.length) {
+      db.prepare(`UPDATE users SET ${keys.map((k) => `${k} = @${k}`).join(', ')} WHERE id = @id`).run({
+        ...changes,
+        id: user.id,
+      });
+    }
+    // Deactivating or resetting a password signs that person out everywhere.
+    if (!isSelf && (changes.active === 0 || changes.password_hash)) {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    }
+    res.json({ user: publicUser(q.userById.get(user.id)) });
+  });
+
+  // Move every lead from one person to another (e.g. when someone leaves).
+  api.post('/users/:id/reassign', requireAdmin, (req, res) => {
+    const from = q.userById.get(Number(req.params.id));
+    if (!from) throw new HttpError(404, 'User not found.');
+    const to = activeUserOr400(req.body?.to_user_id);
+    if (to.id === from.id) throw new HttpError(400, 'Pick a different person.');
+    const info = db
+      .prepare('UPDATE leads SET owner_id = ?, updated_at = ? WHERE owner_id = ?')
+      .run(to.id, U.nowIso(), from.id);
+    res.json({ moved: info.changes });
+  });
+
+  // =========================================================
+  // Export & backup (admin)
+  // =========================================================
+  api.get('/export/leads.csv', requireAdmin, (req, res) => {
+    const scope = leadScope(req);
+    const rows = db
+      .prepare(
+        `SELECT ${LEAD_COLS}, ${LAST_COMMENT} FROM leads l JOIN users u ON u.id = l.owner_id
+         WHERE ${scope.sql} ORDER BY l.created_at`
+      )
+      .all(...scope.params);
+    const cols = [
+      ['id', 'ID'],
+      ['business_name', 'Business'],
+      ['business_type', 'Type'],
+      ['status', 'Status'],
+      ['city', 'City'],
+      ['area', 'Area'],
+      ['address', 'Address'],
+      ['owner_name', 'Owner'],
+      ['owner_mobile', 'Owner mobile'],
+      ['manager_name', 'Manager'],
+      ['manager_mobile', 'Manager mobile'],
+      ['staff_name', 'Staff'],
+      ['staff_mobile', 'Staff mobile'],
+      ['next_followup_date', 'Next follow-up'],
+      ['next_followup_type', 'Follow-up type'],
+      ['next_followup_note', 'Follow-up note'],
+      ['last_contact_date', 'Last contact'],
+      ['last_comment', 'Last comment'],
+      ['salesperson', 'Salesperson'],
+      ['created_date', 'Added on'],
+      ['latitude', 'Latitude'],
+      ['longitude', 'Longitude'],
+    ];
+    const cell = (v) => {
+      if (v == null) return '';
+      let s = String(v);
+      // Stop spreadsheet apps from running cell text as a formula.
+      if (/^[=@\t\r]/.test(s) || (/^[+-]/.test(s) && /[^\d+\-\s]/.test(s))) s = "'" + s;
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = [cols.map((c) => c[1]).join(',')];
+    for (const r of rows) lines.push(cols.map((c) => cell(r[c[0]])).join(','));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="rite-crm-leads-${U.today()}.csv"`);
+    res.send('﻿' + lines.join('\r\n'));
+  });
+
+  api.get('/backup', requireAdmin, async (req, res) => {
+    const tmp = path.join(os.tmpdir(), `rite-crm-backup-${Date.now()}.db`);
+    await db.backup(tmp);
+    res.download(tmp, `rite-crm-backup-${U.today()}.db`, () => fs.unlink(tmp, () => {}));
+  });
+
+  // ---------- errors ----------
+  api.use((req, res, next) => next(new HttpError(404, 'Not found.')));
+  app.use((err, req, res, next) => {
+    if (err.type === 'entity.parse.failed') err = new HttpError(400, 'Invalid request.');
+    if (err.type === 'entity.too.large') err = new HttpError(413, 'Request is too large.');
+    const status = err.status || 500;
+    if (status >= 500) console.error(err);
+    res.status(status).json({ error: status >= 500 ? 'Something went wrong on the server.' : err.message });
+  });
+
+  return app;
+}
+
+/** Creates the first admin account if the database has no users yet. */
+async function ensureAdmin(db, env = process.env) {
+  const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
+  if (count > 0) return null;
+  const username = env.ADMIN_USERNAME || 'admin';
+  let password = env.ADMIN_PASSWORD;
+  let generated = false;
+  if (!password) {
+    password = require('crypto').randomBytes(9).toString('base64url');
+    generated = true;
+  }
+  checkPasswordStrength(password);
+  db.prepare(
+    "INSERT INTO users (name, username, mobile, password_hash, role, active, created_at) VALUES (?, ?, NULL, ?, 'admin', 1, ?)"
+  ).run(env.ADMIN_NAME || 'Admin', username, await hashPassword(password), U.nowIso());
+  return { username, password, generated };
+}
+
+module.exports = { createApp, ensureAdmin };
