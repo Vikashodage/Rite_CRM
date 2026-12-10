@@ -28,7 +28,7 @@ const html = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#1d3a9c">
+<meta name="theme-color" content="#ffffff">
 <title>Rite CRM preview</title>
 <meta name="claude:search" content="Clickable preview of a field sales CRM for selling to restaurants, hotels, cafes, gyms, salons and spas, running on sample data. Log in as the admin or a salesperson, see overdue, today and tomorrow follow-ups and the sales pipeline, add a visit, log calls and plan the next two weeks. Looks like a phone app with blue ink, ruled lists and rubber-stamp dates.">
 <style>

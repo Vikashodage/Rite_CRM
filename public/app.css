@@ -676,9 +676,9 @@ select.input {
 .s-all { --c: var(--ink); --w: var(--ink-wash); }
 .s-visited { --c: #5f6368; --w: #f1f3f4; }
 .s-interested { --c: #1967d2; --w: #e8f0fe; }
-.s-quotation_sent { --c: #b06000; --w: #fef7e0; --bar: #f9ab00; }
+.s-quotation_sent { --c: #9a5200; --w: #fef7e0; --bar: #f9ab00; }
 .s-closing { --c: #8430ce; --w: #f3e8fd; }
-.s-converted { --c: #188038; --w: #e6f4ea; }
+.s-converted { --c: #137333; --w: #e6f4ea; }
 .s-onboarded { --c: #0d652d; --w: #ceead6; }
 .s-not_interested { --c: #c5221f; --w: #fce8e6; }
 
