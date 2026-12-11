@@ -141,8 +141,8 @@ Upgrading from the first version: the database upgrades itself on start and keep
 
 The team's phones need to reach it over HTTPS (also required for the GPS button). Any host that runs Node.js or Docker and gives you a **persistent disk** works. Without a persistent disk you lose all data on every redeploy.
 
-Example with Railway (`railway.json` sets the Dockerfile build, the health check and restarts):
-1. Create a project from this GitHub repo. Pick the region closest to the team (for India: Southeast Asia, Singapore).
+Example with Railway:
+1. Create a project from this GitHub repo. It builds from the `Dockerfile`. Pick the region closest to the team (for India: Southeast Asia, Singapore). Under the service's **Settings**, set the health check path to `/api/health` and restart on failure (`railway.json` has the same settings, for projects that read it).
 2. Add a volume mounted at `/data`. Everything lives there: the database, nightly backups, `pin-key.secret` and `push-keys.json`.
 3. Set variables: `DB_FILE=/data/rite-crm.db`, `NODE_ENV=production`, `APP_TIMEZONE=Asia/Kolkata`. Either set `ADMIN_PASSWORD` (12+ characters of your own) before the first deploy, or leave it out and read the generated password in the first deploy's log (**Deployments → View logs**, the line "Generated password").
 4. Generate a domain and open it. Log in as `admin` (use the admin login link under the button), then change the password from **My account**.
