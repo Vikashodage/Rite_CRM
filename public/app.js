@@ -349,6 +349,8 @@
   const DONE = ['onboarded', 'not_interested'];
   // Stages where the quotation amount matters (and is shown).
   const PRICED = ['quotation_sent', 'closing', 'converted', 'onboarded'];
+  // Old records can be typed in with their real dates, up to 3 years back (same as the server).
+  const EARLIEST_DAYS = 3 * 366;
   // A lead sitting this long in an open stage is flagged as stuck.
   const STUCK_DAYS = 14;
   function stageAge(l) {
@@ -878,7 +880,11 @@
       const btn = qs('button[type="submit"]', form);
       btn.disabled = true;
       try {
-        await api('POST', '/login', d);
+        const r = await api('POST', '/login', d);
+        if (asAdmin && r.user && r.user.role === 'admin' && !r.user.has_pin) {
+          state.justLoggedIn = true;
+          try { history.replaceState(null, '', '#/quick-login'); } catch { /* ignore */ }
+        }
         await boot();
       } catch (err) {
         showError(form, err);
@@ -1371,6 +1377,7 @@
       : html`<fieldset class="fieldset">
           <legend>This visit</legend>
           <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], 'visit')}</div>
+          ${isAdmin() ? field('Date of this visit', html`<input class="input" type="date" name="visit_date" min="${addDays(today(), -EARLIEST_DAYS)}" max="${today()}" value="${today()}">`, { hint: 'Typing in an old record? Pick the day of the visit. The lead counts as added on that day.' }) : ''}
           ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required placeholder="e.g. Interested, wants a demo next week. Currently using another software."></textarea>`, { required: true })}
           <div class="field"><span class="label">How interested are they?</span>${seg('status', [['visited', 'Not sure yet'], ['interested', 'Interested'], ['quotation_sent', 'Quotation sent'], ['closing', 'Closing'], ['converted', 'Converted'], ['not_interested', 'Not interested']], 'visited')}</div>
           ${stageExtras()}
@@ -1502,6 +1509,7 @@
           if (d.owner_id) lead.owner_id = Number(d.owner_id);
           lead.visit = {
             kind: d.kind,
+            ...(isAdmin() && d.visit_date ? { date: d.visit_date } : {}),
             met_with: d.met_with,
             met_name: d[`${d.met_with}_name`] || null,
             comment: d.comment,
@@ -1548,15 +1556,18 @@
           <fieldset class="fieldset">
             <legend>What happened</legend>
             <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], kind)}</div>
-            ${field('Date', html`<input class="input" type="date" name="date" max="${today()}" value="${today()}">`)}
+            ${field('Date', html`<input class="input" type="date" name="date" min="${addDays(today(), -EARLIEST_DAYS)}" max="${today()}" value="${today()}">`)}
+            <p class="warn-box older-note" hidden>Older than the last visit or call (${l.last_contact_date ? fmtLong(l.last_contact_date) : ''}). It goes into the history on its date. The stage and the next follow-up stay as they are.</p>
             <div class="field"><span class="label">Whom did you meet?</span>${seg('met_with', MET_OPTIONS, '')}</div>
             ${field('Their name', html`<input class="input" name="met_name" maxlength="100">`)}
             ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required></textarea>`, { required: true })}
-            <div class="field"><span class="label">Stage</span>${seg('status', STAGES.map((st) => [st, LABEL.status[st]]), l.status)}</div>
-            ${stageExtras(l)}
+            <div data-now-only>
+              <div class="field"><span class="label">Stage</span>${seg('status', STAGES.map((st) => [st, LABEL.status[st]]), l.status)}</div>
+              ${stageExtras(l)}
+            </div>
             <div data-geo-wrap>${geoBlock()}</div>
           </fieldset>
-          ${followupBlock({ next_followup_type: kind })}
+          <div data-now-only>${followupBlock({ next_followup_type: kind })}</div>
           <div class="form-actions"><button class="btn" type="submit">Save</button></div>
         </form>`,
     });
@@ -1570,10 +1581,22 @@
     on('input[name="met_with"]', 'change', (e) => {
       if (names[e.target.value] && !form.elements.met_name.value) form.elements.met_name.value = names[e.target.value];
     });
+    // Filling in an old record: dated before the last visit, it changes neither stage nor follow-up,
+    // and where the phone is now says nothing about it.
+    const isOlder = () => !!(l.last_contact_date && form.elements.date.value && form.elements.date.value < l.last_contact_date);
     const geoWrap = qs('[data-geo-wrap]');
-    const syncKind = () => { geoWrap.hidden = form.elements.kind.value !== 'visit'; };
+    const syncKind = () => { geoWrap.hidden = form.elements.kind.value !== 'visit' || isOlder(); };
     on('input[name="kind"]', 'change', syncKind);
     syncKind();
+    const syncDate = () => {
+      const older = isOlder();
+      qs('.older-note', form).hidden = !older;
+      qsa('[data-now-only]', form).forEach((x) => { x.hidden = older; });
+      syncKind();
+    };
+    on('input[name="date"]', 'change', syncDate);
+    on('input[name="date"]', 'input', syncDate);
+    syncDate();
 
     // Repeat the price in history only when it changes or the stage moves to a priced one.
     const logExtras = (d) => {
@@ -1584,10 +1607,12 @@
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const d = formData(form);
+      const older = isOlder();
       if (!d.comment) return showError(form, new Error('Write what they said.'));
-      const stageIssue = stageProblem(d);
+      if (d.date && d.date < addDays(today(), -EARLIEST_DAYS)) return showError(form, new Error('That date is more than 3 years ago. Check the year.'));
+      const stageIssue = older ? null : stageProblem(d);
       if (stageIssue) return showError(form, new Error(`Please add ${stageIssue}.`));
-      const problem = followupProblem(d, d.status);
+      const problem = older ? null : followupProblem(d, d.status);
       if (problem) return showError(form, new Error(`Please add ${problem}.`));
       const btn = qs('button[type="submit"]', form);
       btn.disabled = true;
@@ -1598,11 +1623,9 @@
           met_with: d.met_with || null,
           met_name: d.met_name,
           comment: d.comment,
-          status: d.status,
-          ...logExtras(d),
-          latitude: d.kind === 'visit' ? d.latitude || null : null,
-          longitude: d.kind === 'visit' ? d.longitude || null : null,
-          ...readFollowup(d),
+          latitude: d.kind === 'visit' && !older ? d.latitude || null : null,
+          longitude: d.kind === 'visit' && !older ? d.longitude || null : null,
+          ...(older ? {} : { status: d.status, ...logExtras(d), ...readFollowup(d) }),
         }, { queue: { label: d.kind === 'call' ? 'Call' : 'Visit', detail: d.comment, lead_id: l.id, lead_name: l.business_name } });
         clearDraft();
         toast(r.queued ? `${d.kind === 'call' ? 'Call' : 'Visit'} saved on this phone. It will be sent when you have signal.` : d.kind === 'call' ? 'Call saved' : 'Visit saved');
@@ -1724,7 +1747,7 @@
             </div>
             <div data-for-role="admin" hidden>
               ${field('Username', html`<input class="input" name="username" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="e.g. suresh">`, { required: true })}
-              ${field('Password', html`<input class="input" name="password" minlength="12" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Admins log in with username and password, because they can see every lead. Share it with them; they can change it from My account.' })}
+              ${field('Password', html`<input class="input" name="password" minlength="12" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Admins log in with username and password, because they can see every lead. Share it with them; they can change it, and add their own mobile and PIN login, from My account.' })}
             </div>
             <div class="field"><button class="btn" type="submit">Add person</button></div>
           </form>
@@ -1738,7 +1761,7 @@
                 <span class="small muted">${u.city ? `${u.city}, ` : ''}${u.role === 'admin' ? `username ${u.username}` : fmtPhone(u.mobile) || 'no mobile'}, ${plural(u.lead_count, 'lead')}</span></span>
                 ${u.role === 'sales' && !u.city ? html`<span class="tag off">No city</span>` : ''}
                 ${u.role === 'sales' && u.active && !u.has_pin ? html`<span class="tag off">No PIN</span>` : ''}
-                ${u.role === 'sales' && u.pin_locked ? html`<span class="tag late">Locked</span>` : ''}
+                ${u.pin_locked ? html`<span class="tag late">${u.role === 'admin' ? 'PIN locked' : 'Locked'}</span>` : ''}
                 ${u.role === 'admin' ? html`<span class="tag">Admin</span>` : ''}${u.active ? '' : html`<span class="tag off">Inactive</span>`}
                 <span class="manage">Manage</span>
               </summary>
@@ -1750,9 +1773,11 @@
               <form class="field" data-mobile-for="${u.id}">
                 <span class="label">Mobile number${u.role === 'admin' ? ' (optional for admins)' : ''}</span>
                 <div class="row-2"><input class="input" type="tel" name="mobile" maxlength="20" autocomplete="off" value="${u.mobile ? fmtPhone(u.mobile) : ''}"><button class="btn secondary" type="submit">Save mobile</button></div>
-                ${u.role === 'sales' ? html`<span class="hint">They log in with this number. Change it when they change phones.</span>` : ''}
+                ${u.role === 'sales' ? html`<span class="hint">They log in with this number. Change it when they change phones.</span>`
+                  : u.has_pin ? html`<span class="hint">${u.id === state.user.id ? 'You log' : 'They log'} in with this number and ${u.id === state.user.id ? 'your' : 'their'} own PIN. A new number turns PIN login off until it is set up again from My account.</span>`
+                  : html`<span class="hint">An admin can add PIN login for themselves from My account.</span>`}
               </form>
-              ${u.id === state.user.id ? html`<p class="small muted">Change your own password from My account.</p>` : html`
+              ${u.id === state.user.id ? html`<p class="small muted">Change your own password, or your mobile and PIN login, from <a href="#/me">My account</a>.</p>` : html`
               ${u.role === 'sales' ? html`<form class="field" data-reset-pin="${u.id}">
                 <span class="label">New PIN for ${u.name}</span>
                 <div class="row-2"><input class="input pin-input" name="pin" inputmode="numeric" maxlength="6" value="${genPin(u.mobile)}" autocomplete="off"><button class="btn secondary" type="submit">${u.has_pin ? 'Reset PIN' : 'Set PIN'}</button></div>
@@ -1998,6 +2023,63 @@
     });
   }
 
+  /*
+   * The admin's own quick login. Just after logging in with the password, setting it up the first
+   * time needs no password again (the server checks the same); otherwise it asks for it.
+   */
+  function pinLoginForm(u, askPassword) {
+    return html`<form id="pin-login" novalidate>
+      ${field('Your mobile number', html`<input class="input input-mid" type="tel" name="mobile" maxlength="20" autocomplete="tel" placeholder="98765 43210" value="${u.mobile ? fmtPhone(u.mobile) : ''}">`, { required: true, hint: 'A number nobody else in the team uses.' })}
+      ${field(u.has_pin ? 'New PIN' : 'PIN', html`<input class="input input-short pin-input" type="password" name="pin" inputmode="numeric" maxlength="6" autocomplete="new-password">`, { required: true, hint: '6 digits. Not 123456, 111111, a pattern like 121212, or the end of your mobile number.' })}
+      ${field('PIN again', html`<input class="input input-short pin-input" type="password" name="pin2" inputmode="numeric" maxlength="6" autocomplete="new-password">`, { required: true })}
+      ${askPassword ? field('Your current password', html`<input class="input" type="password" name="password" autocomplete="current-password">`, { required: true }) : ''}
+      <div class="field"><button class="btn" type="submit">${u.has_pin ? 'Save new mobile and PIN' : 'Turn on PIN login'}</button></div>
+    </form>`;
+  }
+  function bindPinLoginForm(done) {
+    on('#pin-login', 'submit', async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      const d = formData(form);
+      if (!d.mobile) return showError(form, new Error('Enter your mobile number.'));
+      if (!/^\d{6}$/.test(d.pin || '')) return showError(form, new Error('The PIN is 6 digits.'));
+      if (d.pin !== d.pin2) return showError(form, new Error('The two PINs are different. Type the same PIN twice.'));
+      if (form.elements.password && !d.password) return showError(form, new Error('Enter your current password.'));
+      const btn = qs('button[type="submit"]', form);
+      btn.disabled = true;
+      try {
+        const body = { mobile: d.mobile, pin: d.pin };
+        if (form.elements.password) body.password = d.password;
+        state.user = (await api('POST', '/me/pin-login', body)).user;
+        state.justLoggedIn = false;
+        toast(`Done. You can now log in with ${fmtPhone(state.user.mobile)} and your PIN.`);
+        done();
+      } catch (err) {
+        showError(form, err);
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // Shown once after the admin logs in with the password, until PIN login is set up.
+  function viewQuickLogin() {
+    const u = state.user;
+    if (!isAdmin() || u.has_pin) return go('/', { replace: true });
+    shell({
+      title: 'Faster login',
+      tab: 'team',
+      body: html`
+        <div class="lead-head">
+          <h2>Log in with your mobile and a PIN</h2>
+          <p class="where">Set it once and log in like your team: mobile number and a 6-digit PIN. Your username and password keep working, so a forgotten PIN never locks you out.</p>
+        </div>
+        <div class="pad">${pinLoginForm(u, !state.justLoggedIn)}</div>
+        <div class="detail-actions"><a class="btn secondary" href="#/" id="pin-later">Later</a></div>`,
+    });
+    bindPinLoginForm(() => go('/', { replace: true }));
+    on('#pin-later', 'click', () => { state.justLoggedIn = false; });
+  }
+
   function viewMe() {
     const u = state.user;
     shell({
@@ -2007,7 +2089,7 @@
       body: html`
         <div class="lead-head">
           <h2>${u.name}</h2>
-          <p class="where">${u.role === 'admin' ? `Username: ${u.username}.` : `Mobile: ${fmtPhone(u.mobile)}.`}${u.city ? ` City: ${u.city}.` : ''} ${u.role === 'admin' ? 'Admin: you can see every lead.' : 'You see only the leads you added or were given.'}</p>
+          <p class="where">${u.role === 'admin' ? `Username: ${u.username}.${u.mobile ? ` Mobile: ${fmtPhone(u.mobile)}.` : ''}` : `Mobile: ${fmtPhone(u.mobile)}.`}${u.city ? ` City: ${u.city}.` : ''} ${u.role === 'admin' ? 'Admin: you can see every lead.' : 'You see only the leads you added or were given.'}</p>
           ${u.role !== 'admin' && u.city ? html`<p class="small muted">Your city is set by your admin. Ask them if you move to another city.</p>` : ''}
         </div>
         ${isAdmin() ? html`<h2 class="section-head"><span>Download leads</span></h2>
@@ -2020,7 +2102,14 @@
           <div class="detail-actions"><a class="btn secondary" href="#/reports">My report: visits, calls and wins</a></div>`}
         <h2 class="section-head"><span>Reminders on this phone</span></h2>
         <div class="pad push-box" id="push-box"><p class="small muted">Checking…</p></div>
-        ${u.role === 'admin' ? html`<details class="panel"><summary>Change password</summary><div class="inner">
+        ${u.role === 'admin' ? html`<details class="panel" id="pin-login-panel"><summary>Mobile and PIN login: ${u.has_pin ? 'on' : 'off'}</summary><div class="inner">
+          <p class="small">${u.has_pin
+            ? `You can log in with ${fmtPhone(u.mobile)} and your PIN, like your team. Your username and password still work.`
+            : 'Log in like your team, with your mobile number and a 6-digit PIN. Your username and password keep working, so you can always get in.'}</p>
+          ${pinLoginForm(u, true)}
+          ${u.has_pin ? html`<div class="field"><button class="btn secondary" type="button" id="pin-login-off">Turn off PIN login</button></div>` : ''}
+        </div></details>
+        <details class="panel"><summary>Change password</summary><div class="inner">
           <form id="pw" novalidate>
             ${field('Current password', html`<input class="input" type="password" name="current" autocomplete="current-password" required>`)}
             ${field('New password', html`<input class="input" type="password" name="next" autocomplete="new-password" minlength="12" required>`, { hint: 'At least 12 characters. A short sentence is easiest to remember.' })}
@@ -2038,6 +2127,15 @@
           <p><strong>iPhone (Safari):</strong> tap the Share button, then "Add to Home Screen".</p>
         </div></details>
         <div class="detail-actions"><button class="btn danger" type="button" id="logout">Log out</button></div>`,
+    });
+    bindPinLoginForm(() => viewMe());
+    on('#pin-login-off', 'click', async () => {
+      if (!confirm('Turn off PIN login? You will log in with your username and password only.')) return;
+      try {
+        state.user = (await api('DELETE', '/me/pin-login')).user;
+        toast('PIN login turned off');
+        viewMe();
+      } catch (err) { toast(err.message); }
     });
     renderPushBox();
     if (!state.pushTime && pushSupport() === 'ok') {
@@ -2069,7 +2167,7 @@
       } catch (err) { showError(form, err); }
     });
     on('#logout', 'click', async () => {
-      const wasAdmin = isAdmin();
+      const wasAdmin = isAdmin() && !state.user.has_pin;
       const waiting = outbox().length;
       if (waiting && !confirm(`${plural(waiting, 'save')} made without signal ${waiting === 1 ? 'has' : 'have'} not been sent yet. Logging out deletes ${waiting === 1 ? 'it' : 'them'} from this phone. Log out anyway?`)) return;
       // Stop this phone's reminders for this person (the next person turns on their own).
@@ -2784,6 +2882,7 @@
     [/^\/plan$/, viewPlan, 'Plan', 'plan'],
     [/^\/team$/, viewTeam, 'Team', 'team'],
     [/^\/me$/, viewMe, 'My account', 'me'],
+    [/^\/quick-login$/, viewQuickLogin, 'Faster login', 'team'],
     [/^\/activity$/, viewActivity, 'Activity log', 'team'],
     [/^\/deleted$/, viewDeleted, 'Deleted leads', 'team'],
     [/^\/backups$/, viewBackups, 'Backups', 'team'],

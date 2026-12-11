@@ -375,6 +375,7 @@
     const date = b.date || t;
     if (!isDate(date)) throw new E(400, 'Visit date is not a valid date.');
     if (date > t) throw new E(400, "You can't log a visit in the future.");
+    if (date < addDays(t, -3 * 366)) throw new E(400, 'That visit date is more than 3 years ago. Check the year.');
     if (b.met_with && !MET.includes(b.met_with)) throw new E(400, 'Unknown contact person.');
     const comment = str(b.comment, 2000);
     if (!comment) throw new E(400, 'Write what they said.');
@@ -385,7 +386,18 @@
       ...parseFu(b, t), latitude: b.latitude ? Number(b.latitude) : null, longitude: b.longitude ? Number(b.longitude) : null,
     };
   }
+  // A visit dated before the lead's last one goes into the history only (same as src/app.js).
+  const olderVisit = (l, a) =>
+    a.kind !== 'note' && l.last_contact_date && a.date < l.last_contact_date
+      ? { ...a, status_after: null, quote_amount: null, lost_reason: null, next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null }
+      : null;
   function record(l, userId, a) {
+    const old = olderVisit(l, a);
+    if (old) {
+      db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), ...old, status_from: l.status });
+      l.updated_at = nowIso();
+      return;
+    }
     db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), quote_amount: null, lost_reason: null, ...a, status_from: l.status });
     if (a.status_after && a.status_after !== l.status) l.stage_since = a.date;
     if (a.quote_amount) l.quote_amount = a.quote_amount;
@@ -426,7 +438,8 @@
     const locked = () => {
       const min = Math.max(1, Math.ceil((u.locked - Date.now()) / 60000));
       const wait = min < 90 ? `${min} minute${min === 1 ? '' : 's'}` : `${Math.ceil(min / 60)} hours`;
-      return new E(429, `Too many wrong PINs. Try again in ${wait}, or ask your admin to reset your PIN.`);
+      const or = u.role === 'admin' ? 'log in with your username and password' : 'ask your admin to reset your PIN';
+      return new E(429, `Too many wrong PINs. Try again in ${wait}, or ${or}.`);
     };
     if (u.locked > Date.now()) throw locked();
     if (u.pin !== String(pin)) {
@@ -451,10 +464,11 @@
     if (b.mobile !== undefined) {
       const k = key10(normPhone(b.mobile));
       if (!k || !b.pin) throw new E(400, 'Enter your mobile number and PIN.');
-      const u = db.users.find((x) => x.role === 'sales' && x.mobile && key10(x.mobile) === k);
+      const u = db.users.find((x) => x.mobile && key10(x.mobile) === k);
       if (!u || !u.active || !u.pin) throw new E(401, 'Wrong mobile number or PIN.');
       if (!tryPin(u, b.pin)) throw new E(401, 'Wrong mobile number or PIN.');
       db.me = u.id;
+      db.loginAt = Date.now();
       log(u.id, 'login', 'Logged in', { subject: u.id });
       return { user: pub(u) };
     }
@@ -462,6 +476,7 @@
     if (!u || !u.active || !u.password || u.password !== b.password) throw new E(401, 'Wrong username or password.');
     if (u.role !== 'admin') throw new E(403, 'Salespeople log in with their mobile number and PIN. Ask your admin for your PIN.');
     db.me = u.id;
+    db.loginAt = Date.now();
     log(u.id, 'login', 'Logged in', { subject: u.id });
     return { user: pub(u) };
   });
@@ -475,6 +490,30 @@
     if (b.next === b.current) throw new E(400, 'Pick a PIN different from the current one.');
     u.pin = b.next;
     return { ok: true };
+  });
+  // The admin's own mobile and PIN login (same rules as src/app.js).
+  route('POST', /^\/me\/pin-login$/, (q, b) => {
+    const u = me();
+    if (u.role !== 'admin') throw new E(400, 'Change your PIN under Change PIN.');
+    const fresh = Date.now() - (db.loginAt || 0) < 15 * 60 * 1000;
+    if (b.password || !(fresh && !u.pin)) {
+      if (!b.password) throw new E(400, 'Enter your current password.');
+      if (b.password !== u.password) throw new E(400, 'Current password is wrong.');
+    }
+    const mobile = loginMobile(b.mobile, u.id);
+    checkPin(b.pin, mobile);
+    log(u.id, 'user.pin', u.pin ? 'Changed their mobile and PIN login' : 'Set up mobile and PIN login', { subject: u.id });
+    Object.assign(u, { mobile, pin: String(b.pin), fails: 0, locks: 0, locked: 0 });
+    return { user: pub(u) };
+  });
+  route('DELETE', /^\/me\/pin-login$/, () => {
+    const u = me();
+    if (u.role !== 'admin') throw new E(400, 'Only an admin can turn off PIN login.');
+    if (u.pin) {
+      Object.assign(u, { pin: null, fails: 0, locks: 0, locked: 0 });
+      log(u.id, 'user.pin', 'Turned off mobile and PIN login', { subject: u.id });
+    }
+    return { user: pub(u) };
   });
   route('POST', /^\/me\/password$/, (q, b) => {
     const u = me();
@@ -586,7 +625,8 @@
     if (visit) checkStage(visit.status_after, visit, data);
     else checkStage(data.status, data);
     if (data.status !== 'not_interested') data.lost_reason = null;
-    const l = blankLead({ ...data, owner_id: owner, created_by: u.id, created_date: t });
+    const addedOn = u.role === 'admin' && visit && visit.date < t ? visit.date : t;
+    const l = blankLead({ ...data, owner_id: owner, created_by: u.id, created_date: addedOn, stage_since: addedOn });
     db.leads.push(l);
     if (visit) record(l, u.id, visit);
     log(u.id, 'lead.add', `Added ${l.business_name}${owner !== u.id ? ` for ${out(l).salesperson}` : ''}`, { lead: l.id });
@@ -635,7 +675,8 @@
   route('POST', /^\/leads\/(\d+)\/interactions$/, (q, b, id) => {
     const u = me();
     const l = getLead(id);
-    const a = parseAct(b, day());
+    const parsed = parseAct(b, day());
+    const a = olderVisit(l, parsed) || parsed;
     checkStage(a.status_after, a, l);
     if (a.status_after && a.status_after !== l.status) logStage(u, l, a.status_after);
     record(l, u.id, a);
@@ -987,6 +1028,8 @@
     const c = {};
     if (b.mobile !== undefined) c.mobile = role === 'sales' || b.mobile ? loginMobile(b.mobile, u.id) : null;
     const mobile = c.mobile !== undefined ? c.mobile : u.mobile;
+    // An admin's PIN belongs to the number they set it up with.
+    if (role === 'admin' && u.pin && c.mobile !== undefined && key10(c.mobile || '') !== key10(u.mobile || '')) c.pin = null;
     if (b.city !== undefined) {
       c.city = snapPlace({ city: clean(str(b.city, 80)) }).city || null;
       if (!c.city && role === 'sales') throw new E(400, 'A salesperson needs a city.');
@@ -997,7 +1040,7 @@
       c.password = b.password;
     }
     if (b.pin !== undefined) {
-      if (role !== 'sales') throw new E(400, 'Admins log in with a password, not a PIN.');
+      if (role !== 'sales') throw new E(400, 'Admins set their own PIN from My account.');
       checkPin(b.pin, mobile);
       Object.assign(c, { pin: b.pin, fails: 0, locks: 0, locked: 0 });
     }

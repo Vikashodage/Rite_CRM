@@ -33,10 +33,13 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - Logging a visit or call can also set the stage. Onboarded and Not interested clear the follow-up; other moves keep it.
 - Plan screen: a 14-day strip with a count per day; tap a day to see that day's list
 - Change the date without logging a visit ("shop was closed"); the change is kept in history
+- Typing in old records: a visit or call can be given any date in the last 3 years. One dated before the lead's last visit or call goes into the history on its date and changes nothing else: the stage, next follow-up and quotation stay as the newer visit left them (the form says so and hides those parts). Enter old visits oldest first if you want each one to set the stage.
+- On **New lead**, the admin also gets **Date of this visit**. Pick an old date and the lead counts as added on that day (in Reports too), with that visit as its first. A salesperson's new lead is always dated the day it is saved.
 
 **Logging in**
 - Salespeople log in with their mobile number and a 6-digit PIN. The admin sets the PIN when adding them (one is suggested) and can send the login details on WhatsApp in one tap. Salespeople can change their PIN from the Me page.
 - Easy-to-guess PINs are refused: 123456, 111111, patterns like 121212 or 123123, and the last digits of their own mobile number.
+- The admin can log in the same way. After logging in with the username and password, the app offers **Log in with your mobile and a PIN**: type your mobile number and a PIN twice, and from then on log in like the team. It is optional ("Later"), the admin sets it alone (nobody else can set or see an admin's PIN), and the username and password keep working, so a forgotten or locked PIN never locks the admin out. Change or turn it off under **My account → Mobile and PIN login**; that needs the current password. Another admin changing your mobile number on Team turns your PIN login off.
 - Five wrong PINs lock that account for 15 minutes. Each lock in a row lasts twice as long (30 minutes, 1 hour, 2 hours … up to a day), so slow guessing gets nowhere. Wrong current PINs on Change PIN count too. The admin sees "Locked" on the Team page, and setting a new PIN unlocks it straight away. A salesperson who is already logged in isn't affected by a lock.
 - The admin logs in with a username and password of at least 12 characters, because an admin account can see every lead. "Admin? Log in with username and password" is under the login button.
 - Wrong logins are also limited per device and per account across devices, including guesses sent all at once.
@@ -123,6 +126,8 @@ Nothing is written into the code. The first time the app starts with an empty da
 
 After that the database is the only place the password lives (as a scrypt hash). Changing `ADMIN_PASSWORD` later does nothing. Change the password from **My account → Change password**. To add a second admin, add a person on **Team** with access *Admin*; admins can reset each other's passwords.
 
+For everyday use the admin can add a mobile number and PIN (offered right after a password login, or **My account → Mobile and PIN login**) and log in like the team. The password stays as the way back in.
+
 ### Forgot the admin password
 
 Set `ADMIN_RESET_PASSWORD` to a new password (12+ characters) in the server settings and restart. On start the app gives that password to the admin named by `ADMIN_USERNAME` (default `admin`), switches the account back on if it was off, signs it out on every phone, and writes it to the activity log. The log line says what happened. Log in, then delete `ADMIN_RESET_PASSWORD`. Each value works once: leaving it set does not undo a password you change afterwards. Anyone who can change the server's settings can do this, so keep the hosting account itself locked down (strong password and two-step login).
@@ -177,7 +182,7 @@ Everything is in one file (`rite-crm.db`).
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, reminders (encryption checked against an independent implementation, 9 am summary, timed reminder, each sent once), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, Excel and CSV export (the Excel file is read back to check dates, numbers and phone numbers), the forgotten-password reset, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, reminders (encryption checked against an independent implementation, 9 am summary, timed reminder, each sent once), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, Excel and CSV export (the Excel file is read back to check dates, numbers and phone numbers), the forgotten-password reset, the admin's own mobile and PIN login, typing in old records with their real dates, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin, applies `ADMIN_RESET_PASSWORD`

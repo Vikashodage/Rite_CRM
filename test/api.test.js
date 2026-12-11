@@ -1462,3 +1462,130 @@ test('reminders: 9 am summary and 15 minutes before a timed follow-up, each sent
     f.close();
   }
 });
+
+test('admin sets up their own mobile and PIN: first time without password, later with it', async () => {
+  const f = await freshServer();
+  try {
+    const { boss, at, db } = f;
+    const me = (await boss.get('/me')).data.user;
+    assert.equal(me.has_pin, false);
+    // Salespeople can't use it, and nobody can PIN-login as the admin yet.
+    const s = await boss.post('/users', { name: 'Ravi Patil', mobile: '9876543210', city: 'Mumbai', pin: '482913' });
+    const ravi = client(at);
+    await ravi.pinLogin('9876543210', '482913');
+    assert.equal((await ravi.post('/me/pin-login', { mobile: '9811111111', pin: '739182' })).status, 400);
+    // Checks: a salesperson's number, a weak PIN, a non-mobile.
+    assert.match((await boss.post('/me/pin-login', { mobile: '9876543210', pin: '739182' })).data.error, /Ravi Patil already uses/);
+    assert.match((await boss.post('/me/pin-login', { mobile: '9811111111', pin: '123456' })).data.error, /too easy/);
+    assert.match((await boss.post('/me/pin-login', { mobile: '12345', pin: '739182' })).data.error, /10-digit|phone number/);
+    const laptop = client(at);
+    await laptop.login('boss', 'boss-password-1');
+    // Just logged in with the password: no need to type it again.
+    const set = await boss.post('/me/pin-login', { mobile: '98111 11111', pin: '739182' });
+    assert.equal(set.status, 200, JSON.stringify(set.data));
+    assert.equal(set.data.user.has_pin, true);
+    assert.equal((await boss.get('/me')).data.user.has_pin, true, 'still logged in on this phone');
+    assert.equal((await laptop.get('/me')).status, 200, 'adding a PIN signs nobody out');
+    const phone = client(at);
+    const r = await phone.pinLogin('9811111111', '739182');
+    assert.equal(r.data.user.role, 'admin');
+    assert.equal((await phone.get('/users')).status, 200, 'a full admin login');
+    // Changing it later needs the password, even on a fresh login.
+    assert.match((await phone.post('/me/pin-login', { mobile: '9811111111', pin: '582047' })).data.error, /current password/);
+    assert.match((await phone.post('/me/pin-login', { mobile: '9811111111', pin: '582047', password: 'nope' })).data.error, /wrong/);
+    assert.equal((await phone.post('/me/pin-login', { mobile: '9811111111', pin: '582047', password: 'boss-password-1' })).status, 200);
+    assert.equal((await boss.get('/me')).status, 401, 'other phones signed out on a change');
+    assert.equal((await laptop.get('/me')).status, 401);
+    // An older login can't set it up without the password either.
+    db.prepare("UPDATE sessions SET created_at = '2020-01-01T00:00:00.000Z'").run();
+    db.prepare('UPDATE users SET pin_hash = NULL WHERE username = ?').run('boss');
+    assert.match((await phone.post('/me/pin-login', { mobile: '9811111111', pin: '582047' })).data.error, /current password/);
+    assert.equal((await phone.post('/me/pin-login', { mobile: '9811111111', pin: '582047', password: 'boss-password-1' })).status, 200);
+
+    // Five wrong PINs lock the PIN route only; the password still works, and the message says so.
+    const thief = client(at);
+    for (let i = 0; i < 4; i++) assert.equal((await thief.post('/login', { mobile: '9811111111', pin: '000001' })).status, 401);
+    const locked = await thief.post('/login', { mobile: '9811111111', pin: '000002' });
+    assert.equal(locked.status, 429);
+    assert.match(locked.data.error, /log in with your username and password/);
+    await client(at).login('boss', 'boss-password-1');
+    // Setting it up again clears the lock.
+    assert.equal((await phone.post('/me/pin-login', { mobile: '9811111111', pin: '582047', password: 'boss-password-1' })).status, 200);
+    await client(at).pinLogin('9811111111', '582047');
+
+    // Team edits: another admin can't set this admin's PIN; a new number turns PIN login off.
+    const bossId = me.id;
+    assert.match((await phone.patch(`/users/${bossId}`, { pin: '582047' })).data.error, /from My account/);
+    assert.equal((await phone.patch(`/users/${bossId}`, { mobile: '9822222222' })).status, 200);
+    assert.equal((await client(at).post('/login', { mobile: '9822222222', pin: '582047' })).status, 401);
+    assert.ok(db.prepare("SELECT summary FROM audit_log WHERE action = 'user.edit'").all().some((a) => /turned off Admin's PIN login, because the mobile changed/i.test(a.summary)));
+    // Turning it off.
+    const p2 = client(at);
+    await p2.login('boss', 'boss-password-1');
+    assert.equal((await p2.post('/me/pin-login', { mobile: '9822222222', pin: '582047' })).status, 200);
+    assert.equal((await p2.del('/me/pin-login')).data.user.has_pin, false);
+    assert.equal((await client(at).post('/login', { mobile: '9822222222', pin: '582047' })).status, 401);
+    const audit = db.prepare("SELECT summary FROM audit_log WHERE action = 'user.pin' ORDER BY id").all().map((a) => a.summary);
+    assert.deepEqual(audit.slice(0, 2), ['Set up mobile and PIN login', 'Changed their mobile and PIN login']);
+    assert.equal(audit.at(-1), 'Turned off mobile and PIN login');
+    assert.equal(s.status, 201);
+  } finally {
+    f.close();
+  }
+});
+
+test('typing in old records: back-dated new lead, older visits go into history only', async () => {
+  const f = await freshServer();
+  try {
+    const { boss, at, db } = f;
+    const s = await boss.post('/users', { name: 'Ravi Patil', mobile: '9876543210', city: 'Mumbai', pin: '482913' });
+    const raviId = s.data.user.id;
+    const d = (n) => U.addDays(today, -n);
+    // The admin enters a lead visited 40 days ago, for Ravi.
+    const add = await boss.post('/leads', {
+      business_name: 'Old Bakery', owner_mobile: '9000000011', city: 'Mumbai', owner_id: raviId,
+      visit: { kind: 'visit', date: d(40), comment: 'First visit', status: 'interested', next_followup_date: tomorrow },
+    });
+    assert.equal(add.status, 201, JSON.stringify(add.data));
+    const lead = add.data.lead;
+    assert.deepEqual([lead.created_date, lead.stage_since, lead.last_contact_date], [d(40), d(40), d(40)]);
+    assert.equal(lead.salesperson, 'Ravi Patil');
+    // A later visit moves things on as usual.
+    let r = await boss.post(`/leads/${lead.id}/interactions`, {
+      kind: 'call', date: d(10), comment: 'Sent price list', status: 'quotation_sent', quote_amount: 25000, next_followup_date: U.addDays(today, 3),
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.deepEqual([r.data.lead.status, r.data.lead.stage_since, r.data.lead.next_followup_date], ['quotation_sent', d(10), U.addDays(today, 3)]);
+    // A visit in between, typed in afterwards: kept in the history, changes nothing else.
+    r = await boss.post(`/leads/${lead.id}/interactions`, {
+      kind: 'visit', date: d(25), comment: 'Met the manager', status: 'not_interested', lost_reason: 'Price', next_followup_date: tomorrow,
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const l = r.data.lead;
+    assert.deepEqual(
+      [l.status, l.stage_since, l.last_contact_date, l.next_followup_date, l.quote_amount, l.lost_reason],
+      ['quotation_sent', d(10), d(10), U.addDays(today, 3), 25000, null]
+    );
+    const mid = r.data.interactions.find((i) => i.comment === 'Met the manager');
+    assert.deepEqual([mid.date, mid.status_after, mid.next_followup_date], [d(25), null, null]);
+    assert.equal(r.data.interactions.length, 3);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'lead.stage'").get().n, 1, 'no stage move logged');
+    // Same day as the last visit still counts as the latest.
+    r = await boss.post(`/leads/${lead.id}/interactions`, { kind: 'visit', date: d(10), comment: 'Second visit that day', status: 'closing' });
+    assert.equal(r.data.lead.status, 'closing', JSON.stringify(r.data));
+
+    // A mistyped year is caught.
+    const old = await boss.post(`/leads/${lead.id}/interactions`, { kind: 'visit', date: '2019-05-01', comment: 'x' });
+    assert.match(old.data.error, /more than 3 years ago/);
+    // A salesperson's new lead is always dated the day it is saved.
+    const ravi = client(at);
+    await ravi.pinLogin('9876543210', '482913');
+    const own = await ravi.post('/leads', {
+      business_name: 'Ravi Shop', owner_mobile: '9000000022', visit: { kind: 'visit', date: d(5), comment: 'Visited' },
+    });
+    assert.equal(own.status, 201, JSON.stringify(own.data));
+    assert.deepEqual([own.data.lead.created_date, own.data.lead.last_contact_date], [today, d(5)]);
+  } finally {
+    f.close();
+  }
+});

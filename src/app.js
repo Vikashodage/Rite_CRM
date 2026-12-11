@@ -371,12 +371,37 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     };
   }
 
+  // Old records can be typed in with their real dates, up to 3 years back.
+  const EARLIEST_VISIT_DAYS = 3 * 366;
+
+  /*
+   * A visit or call dated before the lead's last one is an old record being filled in. It goes into
+   * the history on its date, but the stage, the next follow-up and the quotation stay as the newer
+   * visit left them. Returns the visit with those parts taken out.
+   */
+  function olderVisit(lead, it) {
+    if (it.kind === 'note' || !lead.last_contact_date || it.date >= lead.last_contact_date) return null;
+    return {
+      ...it,
+      status_after: null,
+      quote_amount: null,
+      lost_reason: null,
+      next_followup_date: null,
+      next_followup_time: null,
+      next_followup_type: null,
+      next_followup_note: null,
+    };
+  }
+
   function parseInteraction(body, today) {
     const kind = body.kind || 'visit';
     if (!['visit', 'call'].includes(kind)) throw new HttpError(400, 'Log a visit or a call.');
     const date = body.date || today;
     if (!U.isDate(date)) throw new HttpError(400, 'Visit date is not a valid date.');
     if (date > today) throw new HttpError(400, "You can't log a visit in the future.");
+    if (date < U.addDays(today, -EARLIEST_VISIT_DAYS)) {
+      throw new HttpError(400, 'That visit date is more than 3 years ago. Check the year.');
+    }
     const met_with = body.met_with || null;
     if (met_with && !MET_WITH.includes(met_with)) throw new HttpError(400, 'Unknown contact person.');
     const comment = str(body.comment, 2000);
@@ -404,6 +429,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   }
 
   function recordInteraction(lead, userId, it) {
+    const old = olderVisit(lead, it);
+    if (old) {
+      q.insertInteraction.run({ lead_id: lead.id, user_id: userId, created_at: U.nowIso(), ...old, status_from: lead.status });
+      db.prepare('UPDATE leads SET updated_at = ? WHERE id = ?').run(U.nowIso(), lead.id);
+      return;
+    }
     q.insertInteraction.run({
       quote_amount: null,
       lost_reason: null,
@@ -483,9 +514,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     return m;
   }
 
-  function salesByMobile(key) {
+  // Salespeople, and admins who set up a PIN themselves, log in with their mobile number.
+  function userByLoginMobile(key) {
     return db
-      .prepare("SELECT * FROM users WHERE role = 'sales' AND mobile IS NOT NULL")
+      .prepare('SELECT * FROM users WHERE mobile IS NOT NULL')
       .all()
       .find((u) => U.phoneKey(u.mobile) === key);
   }
@@ -503,10 +535,11 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     }
   }
 
-  const lockedError = (until) => {
+  const lockedError = (until, role) => {
     const min = Math.max(1, Math.ceil((new Date(until) - Date.now()) / 60000));
     const wait = min < 90 ? `${min} minute${min === 1 ? '' : 's'}` : `${Math.ceil(min / 60)} hours`;
-    return new HttpError(429, `Too many wrong PINs. Try again in ${wait}, or ask your admin to reset your PIN.`);
+    const or = role === 'admin' ? 'log in with your username and password' : 'ask your admin to reset your PIN';
+    return new HttpError(429, `Too many wrong PINs. Try again in ${wait}, or ${or}.`);
   };
   // So a wrong username or number takes as long to check as a wrong password or PIN.
   let dummyHash = null;
@@ -518,17 +551,17 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
    * a row lasts twice as long (15 min, 30, 1 h ... up to a day). Returns true for the right PIN.
    */
   async function tryPin(user, pin) {
-    if (user.pin_locked_until && user.pin_locked_until > U.nowIso()) throw lockedError(user.pin_locked_until);
+    if (user.pin_locked_until && user.pin_locked_until > U.nowIso()) throw lockedError(user.pin_locked_until, user.role);
     const tries = db.prepare('UPDATE users SET pin_fails = pin_fails + 1 WHERE id = ? RETURNING pin_fails').get(user.id).pin_fails;
     const lock = () => {
       const cur = db.prepare('SELECT pin_locks, pin_locked_until FROM users WHERE id = ?').get(user.id);
       // Another try already locked it: don't lock twice for one burst.
-      if (cur.pin_locked_until && cur.pin_locked_until > U.nowIso()) return lockedError(cur.pin_locked_until);
+      if (cur.pin_locked_until && cur.pin_locked_until > U.nowIso()) return lockedError(cur.pin_locked_until, user.role);
       const until = new Date(Date.now() + pinLockMinutes(cur.pin_locks) * 60000).toISOString();
       db.prepare('UPDATE users SET pin_fails = 0, pin_locks = pin_locks + 1, pin_locked_until = ? WHERE id = ?').run(until, user.id);
       const mins = pinLockMinutes(cur.pin_locks);
       audit(null, 'login.locked', `${user.name}'s login locked for ${mins < 90 ? mins + ' minutes' : mins / 60 + ' hours'} after ${PIN_TRIES} wrong PINs`, { subject: user.id });
-      return lockedError(until);
+      return lockedError(until, user.role);
     };
     if (tries > PIN_TRIES) throw lock();
     if (!(await verifyPin(pin, user.pin_hash, pinKey))) {
@@ -548,7 +581,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const pin = String(body.pin || '').slice(0, 20);
     if (!key || !pin) throw new HttpError(400, 'Enter your mobile number and PIN.');
     limiter.hit(req, `pin:${key}`);
-    const user = salesByMobile(key);
+    const user = userByLoginMobile(key);
     if (!user || !user.active || !user.pin_hash) {
       let ghost;
       try {
@@ -645,6 +678,52 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
     auth.startSession(req, res, user.id);
     res.json({ ok: true });
+  });
+
+  /*
+   * An admin's own quick login: their mobile number and a 6-digit PIN, set by the admin alone.
+   * The username and password keep working, so a locked or forgotten PIN never locks them out.
+   * Needs the current password, except for the first set-up in the minutes after logging in.
+   */
+  const FRESH_LOGIN_MS = 15 * 60 * 1000;
+  api.post('/me/pin-login', requireUser, async (req, res) => {
+    const b = req.body || {};
+    const user = q.userById.get(req.user.id);
+    if (user.role !== 'admin') throw new HttpError(400, 'Change your PIN under Change PIN.');
+    const fresh = Date.now() - new Date(req.sessionStarted || 0) < FRESH_LOGIN_MS;
+    if (b.password || !(fresh && !user.pin_hash)) {
+      if (!b.password) throw new HttpError(400, 'Enter your current password.');
+      // Someone holding an unlocked phone gets a few guesses, not unlimited ones.
+      limiter.hit(req, `me:${user.id}`);
+      if (!(await verifyPassword(String(b.password).slice(0, 200), user.password_hash))) {
+        throw new HttpError(400, 'Current password is wrong.');
+      }
+      limiter.clear(req, `me:${user.id}`);
+    }
+    const mobile = loginMobile(b.mobile, user.id);
+    checkPin(b.pin, mobile);
+    db.prepare(
+      'UPDATE users SET mobile = ?, pin_hash = ?, pin_fails = 0, pin_locks = 0, pin_locked_until = NULL WHERE id = ?'
+    ).run(mobile, await hashPin(b.pin, pinKey), user.id);
+    const what = user.pin_hash ? 'Changed their mobile and PIN login' : 'Set up mobile and PIN login';
+    audit(user.id, 'user.pin', what, { subject: user.id });
+    // A changed PIN signs out other devices; adding one for the first time changes no existing login.
+    if (user.pin_hash) {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+      auth.startSession(req, res, user.id);
+    }
+    res.json({ user: publicUser(q.userById.get(user.id)) });
+  });
+
+  // An admin turns their PIN login off; the username and password stay.
+  api.delete('/me/pin-login', requireUser, async (req, res) => {
+    const user = q.userById.get(req.user.id);
+    if (user.role !== 'admin') throw new HttpError(400, 'Only an admin can turn off PIN login.');
+    if (user.pin_hash) {
+      db.prepare('UPDATE users SET pin_hash = NULL, pin_fails = 0, pin_locks = 0, pin_locked_until = NULL WHERE id = ?').run(user.id);
+      audit(user.id, 'user.pin', 'Turned off mobile and PIN login', { subject: user.id });
+    }
+    res.json({ user: publicUser(q.userById.get(user.id)) });
   });
 
   // =========================================================
@@ -837,6 +916,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       checkStage(lead.status, lead);
     }
     if (lead.status !== 'not_interested') lead.lost_reason = null;
+    // The admin typing in an old record: the lead is dated from that visit, not from today.
+    const addedOn = req.user.role === 'admin' && visit && visit.date < today ? visit.date : today;
 
     const id = db.transaction(() => {
       const now = U.nowIso();
@@ -851,7 +932,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
             @manager_mobile, @staff_name, @staff_mobile, @business_mobile, @quote_amount, @lost_reason,
             @created_date, @created_by, @created_date, @now, @now)`
         )
-        .run({ ...lead, owner_id: ownerId, created_by: req.user.id, created_date: today, now });
+        .run({ ...lead, owner_id: ownerId, created_by: req.user.id, created_date: addedOn, now });
       const newLead = q.leadById.get(info.lastInsertRowid);
       if (visit) recordInteraction(newLead, req.user.id, visit);
       const forWhom = ownerId !== req.user.id ? ` for ${newLead.salesperson}` : '';
@@ -929,7 +1010,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   api.post('/leads/:id/interactions', requireUser, (req, res) => {
     const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
-    const it = parseInteraction(req.body || {}, today);
+    const parsed = parseInteraction(req.body || {}, today);
+    const it = olderVisit(lead, parsed) || parsed;
     checkStage(it.status_after, it, lead);
     db.transaction(() => {
       recordInteraction(lead, req.user.id, it);
@@ -1226,6 +1308,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       changes.mobile = role === 'sales' || b.mobile ? loginMobile(b.mobile, user.id) : null;
     }
     const mobile = changes.mobile !== undefined ? changes.mobile : user.mobile;
+    // An admin's PIN belongs to the number they set it up with; a new number needs a new PIN.
+    if (role === 'admin' && user.pin_hash && changes.mobile !== undefined && U.phoneKey(changes.mobile || '') !== U.phoneKey(user.mobile || '')) {
+      changes.pin_hash = null;
+    }
     if (b.city !== undefined) {
       changes.city = snapPlace({ city: clean(str(b.city, 80)) }).city;
       if (!changes.city && role === 'sales') throw new HttpError(400, 'A salesperson needs a city.');
@@ -1237,7 +1323,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       changes.password_hash = await hashPassword(b.password);
     }
     if (b.pin !== undefined) {
-      if (role !== 'sales') throw new HttpError(400, 'Admins log in with a password, not a PIN.');
+      if (role !== 'sales') throw new HttpError(400, 'Admins set their own PIN from My account.');
       checkPin(b.pin, mobile);
       changes.pin_hash = await hashPin(b.pin, pinKey);
       changes.pin_fails = 0;
@@ -1275,6 +1361,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       if (d.mobile) said.push(`changed ${user.name}'s mobile`);
       if (d.city) said.push(`changed ${user.name}'s city to ${changes.city || 'none'}`);
       if (changes.pin_hash && !d.role) said.push(`reset ${user.name}'s PIN`);
+      if (changes.pin_hash === null && !d.role) said.push(`turned off ${user.name}'s PIN login, because the mobile changed`);
       if (changes.password_hash && changes.password_hash !== NO_PASSWORD && !d.role) said.push(`reset ${user.name}'s password`);
       if (said.length) {
         const text = said.join('; ');

@@ -154,7 +154,8 @@ function createAuth(db) {
       'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)'
     ),
     getSession: db.prepare(`
-      SELECT s.token_hash, s.expires_at, u.id, u.name, u.username, u.mobile, u.role, u.city, u.active
+      SELECT s.token_hash, s.expires_at, s.created_at AS session_started, u.id, u.name, u.username, u.mobile,
+        u.role, u.city, u.active, u.pin_hash IS NOT NULL AS has_pin
       FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?`),
     touchSession: db.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?'),
@@ -199,7 +200,10 @@ function createAuth(db) {
       mobile: row.mobile,
       role: row.role,
       city: row.city || null,
+      has_pin: !!row.has_pin,
     };
+    // When this login started: a few steps are allowed without the password just after it.
+    req.sessionStarted = row.session_started;
     next();
   }
 
