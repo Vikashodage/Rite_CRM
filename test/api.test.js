@@ -3,7 +3,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { openDb } = require('../src/db');
-const { createApp, ensureAdmin } = require('../src/app');
+const { createApp, ensureAdmin, resetAdminPassword } = require('../src/app');
 const { createLoginLimiter, hashPin, verifyPin, hashPassword } = require('../src/auth');
 const U = require('../src/util');
 
@@ -29,7 +29,7 @@ after(() => {
 /** Minimal client that keeps its own session cookie. */
 function client(at) {
   let cookie = '';
-  async function call(method, path, body, { csrf = true, headers: extra = {} } = {}) {
+  async function call(method, path, body, { csrf = true, headers: extra = {}, raw = false } = {}) {
     const headers = { ...extra };
     if (cookie) headers.Cookie = cookie;
     if (csrf) headers['X-Requested-With'] = 'rite-crm';
@@ -42,8 +42,8 @@ function client(at) {
     const set = res.headers.get('set-cookie');
     if (set) cookie = set.split(';')[0];
     const type = res.headers.get('content-type') || '';
-    const data = type.includes('json') ? await res.json() : await res.text();
-    return { status: res.status, data };
+    const data = raw ? Buffer.from(await res.arrayBuffer()) : type.includes('json') ? await res.json() : await res.text();
+    return { status: res.status, data, headers: res.headers };
   }
   return {
     get: (p, o) => call('GET', p, undefined, o),
@@ -496,6 +496,42 @@ test('CSV export works for admin and neutralises formulas', async () => {
   assert.match(r.data, /"'=HYPERLINK\(""x""\)"/);
 });
 
+test('Excel export: real dates and numbers, phones kept as text, two sheets', async () => {
+  assert.equal((await ravi.get('/export/leads.xlsx')).status, 403, 'salespeople cannot download');
+  const r = await admin.get('/export/leads.xlsx', { raw: true });
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type'), /spreadsheetml\.sheet/);
+  assert.match(r.headers.get('content-disposition'), /rite-crm-leads-\d{4}-\d{2}-\d{2}\.xlsx/);
+  // Read it back with the same reader the import uses.
+  const { readSheet } = require('../src/sheet');
+  const rows = readSheet(r.data, 'x.xlsx');
+  const head = rows[0];
+  const csvHead = (await admin.get('/export/leads.csv')).data.replace(/^\ufeff/, '').split('\r\n')[0].split(',');
+  assert.deepEqual(head, csvHead, 'same columns as the CSV');
+  const col = (name) => head.indexOf(name);
+  const sharma = rows.find((x) => x[col('Business')] === 'Sharma Electricals');
+  assert.ok(sharma, 'lead is in the file');
+  assert.equal(typeof sharma[col('ID')], 'number');
+  assert.match(sharma[col('Added on')], /^\d{4}-\d{2}-\d{2}$/, 'a date cell, read back as a date');
+  const phoneCell = rows.slice(1).map((x) => x[col('Owner mobile')]).find(Boolean);
+  assert.equal(typeof phoneCell, 'string', 'phones stay text, so no digits are lost');
+  // Formula-looking text is stored as plain text, never as a formula.
+  assert.ok(rows.some((x) => x[col('Business')] === '=HYPERLINK("x")'));
+  const zipText = require('zlib');
+  const core = require('../src/sheet-core');
+  const files = core.zipEntries(r.data);
+  const sheet = (n) => zipText.inflateRawSync(files.get(`xl/worksheets/sheet${n}.xml`).data).toString();
+  assert.doesNotMatch(sheet(1), /<f>/, 'no formulas anywhere');
+  assert.match(zipText.inflateRawSync(files.get('xl/workbook.xml').data).toString(), /name="Visits and calls"/);
+  assert.match(sheet(2), /Sharma Electricals/, 'visits sheet lists the visit');
+  // Filtered to one salesperson: only their leads, and the log says whose.
+  const one = readSheet((await admin.get(`/export/leads.xlsx?owner=${raviId}`, { raw: true })).data, 'x.xlsx');
+  assert.ok(one.slice(1).every((x) => x[col('Salesperson')] === 'Ravi Patil'), 'only Ravi');
+  const log = (await admin.get('/audit?kind=downloads')).data;
+  const entries = log.entries || log.items || log;
+  assert.ok(JSON.stringify(entries).includes("Ravi Patil's leads"), 'activity log names whose leads');
+});
+
 test('admin can delete a lead', async () => {
   const visitsBefore = (await admin.get(`/leads/${priyaLead.id}`)).data.interactions.length;
   const r = await admin.del(`/leads/${priyaLead.id}`);
@@ -564,7 +600,7 @@ test('activity log: edits keep old and new values; stage moves, team changes and
   assert.ok(next.data.entries[0].id < page.data.entries[1].id);
   assert.equal((await ravi.get('/audit')).status, 403);
   await admin.get('/export/leads.csv');
-  assert.match((await admin.get('/audit?kind=downloads')).data.entries[0].summary, /^Downloaded \d+ leads as a spreadsheet$/);
+  assert.match((await admin.get('/audit?kind=downloads')).data.entries[0].summary, /^Downloaded \d+ leads as CSV$/);
 });
 
 test('changing PIN signs out other sessions', async () => {
@@ -806,6 +842,37 @@ test('admin passwords: 12+ characters, no example values, not reset from the Tea
     assert.ok(await ensureAdmin(openDb(':memory:'), { ADMIN_PASSWORD: 'admin-demo-1' }, { allowDemo: true }));
     const gen = await ensureAdmin(openDb(':memory:'), {});
     assert.ok(gen.generated && gen.password.length >= 12);
+  } finally {
+    f.close();
+  }
+});
+
+test('forgotten admin password: ADMIN_RESET_PASSWORD works once, signs out, is logged', async () => {
+  const f = await freshServer();
+  try {
+    const env = { ADMIN_USERNAME: 'boss', ADMIN_RESET_PASSWORD: 'fresh-start-pass-1' };
+    assert.equal(await resetAdminPassword(f.db, {}), null, 'nothing happens without the variable');
+    await assert.rejects(resetAdminPassword(f.db, { ...env, ADMIN_RESET_PASSWORD: 'short-pw' }), /ADMIN_RESET_PASSWORD: .*at least 12/);
+    assert.equal((await resetAdminPassword(f.db, { ...env, ADMIN_USERNAME: 'nobody' })).status, 'no_such_admin');
+    // The boss was switched off by mistake and forgot the password.
+    f.db.prepare("UPDATE users SET active = 0 WHERE username = 'boss'").run();
+    assert.equal((await resetAdminPassword(f.db, env)).status, 'reset');
+    assert.equal((await f.boss.get('/me')).status, 401, 'old sessions are signed out');
+    const again = client(f.at);
+    assert.equal((await again.post('/login', { username: 'boss', password: 'boss-password-1' })).status, 401, 'old password no longer works');
+    await again.login('boss', 'fresh-start-pass-1');
+    const log = (await again.get('/audit?kind=team')).data.entries;
+    assert.ok(log.some((e) => e.action === 'user.password_reset' && /reset from the server settings/.test(e.summary)));
+    // The admin sets their own password; a restart with the variable still set must not undo it.
+    assert.equal((await again.post('/me/password', { current: 'fresh-start-pass-1', next: 'my-own-password-9' })).status, 200);
+    assert.equal((await resetAdminPassword(f.db, env)).status, 'already_used');
+    await client(f.at).login('boss', 'my-own-password-9');
+    // A new value works again.
+    assert.equal((await resetAdminPassword(f.db, { ...env, ADMIN_RESET_PASSWORD: 'second-reset-pass-2' })).status, 'reset');
+    await client(f.at).login('boss', 'second-reset-pass-2');
+    // The used value is not kept in plain text.
+    const kept = f.db.prepare("SELECT value FROM settings WHERE key = 'admin_reset_used'").get().value;
+    assert.ok(!kept.includes('second-reset-pass-2'));
   } finally {
     f.close();
   }

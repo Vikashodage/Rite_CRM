@@ -85,8 +85,14 @@ Works in any phone browser and can be added to the home screen like an app. One 
 
 **Access**
 - The admin creates accounts. Salespeople see only their own leads; the admin sees everyone's and can filter by person.
-- Admin can set or change a salesperson's city, reassign one lead or all of someone's leads, change a salesperson's mobile number, deactivate an account (signs them out at once), reset PINs and passwords, delete leads, export everything to CSV (opens in Excel), and download a full backup.
+- Admin can set or change a salesperson's city, reassign one lead or all of someone's leads, change a salesperson's mobile number, deactivate an account (signs them out at once), reset PINs and passwords, delete leads, download the leads, and download a full backup.
 - Salespeople cannot delete leads, export data, or see who else has which shop. If they enter a number that another salesperson already has, they get a warning without any details.
+
+**Downloading the leads (admin)**
+- **My account → Download leads** gives an **Excel file (.xlsx)** or a **CSV**.
+- The Excel file has two sheets: *Leads* (every field, one row per lead) and *Visits and calls* (every visit and call, with who met whom and the comment). Dates are real dates, so they sort and filter; amounts are numbers; phone numbers keep every digit. The heading row is bold, stays in view, and has filter buttons.
+- CSV has the leads sheet only, for software that doesn't read .xlsx.
+- Both follow the "Showing" picker: whole team, or one salesperson. Each download is written to the activity log, with whose leads it held.
 
 **Small things that matter in the field**
 - Unsaved form text survives the app being closed or the phone locking.
@@ -108,6 +114,18 @@ ADMIN_PASSWORD='a-long-password-of-your-own' npm start
 The password must be at least 12 characters. Leave `ADMIN_PASSWORD` out and one is generated and printed once in the log.
 
 Open http://localhost:3000, tap "Admin? Log in with username and password", and log in as `admin` with that password. Add your salespeople from the **Team** tab: name, mobile number, city and PIN.
+
+### How the admin logs in
+
+Nothing is written into the code. The first time the app starts with an empty database, it makes one admin account from the server's settings:
+- username from `ADMIN_USERNAME` (default `admin`), name from `ADMIN_NAME` (default `Admin`);
+- password from `ADMIN_PASSWORD`: at least 12 characters and your own (the example passwords are refused). Leave it out and a random one is printed once in the server log.
+
+After that the database is the only place the password lives (as a scrypt hash). Changing `ADMIN_PASSWORD` later does nothing. Change the password from **My account → Change password**. To add a second admin, add a person on **Team** with access *Admin*; admins can reset each other's passwords.
+
+### Forgot the admin password
+
+Set `ADMIN_RESET_PASSWORD` to a new password (12+ characters) in the server settings and restart. On start the app gives that password to the admin named by `ADMIN_USERNAME` (default `admin`), switches the account back on if it was off, signs it out on every phone, and writes it to the activity log. The log line says what happened. Log in, then delete `ADMIN_RESET_PASSWORD`. Each value works once: leaving it set does not undo a password you change afterwards. Anyone who can change the server's settings can do this, so keep the hosting account itself locked down (strong password and two-step login).
 
 To try it with demo data first (on an empty database):
 
@@ -156,10 +174,10 @@ Everything is in one file (`rite-crm.db`).
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, reminders (encryption checked against an independent implementation, 9 am summary, timed reminder, each sent once), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, CSV export, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, reminders (encryption checked against an independent implementation, 9 am summary, timed reminder, each sent once), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, Excel and CSV export (the Excel file is read back to check dates, numbers and phone numbers), the forgotten-password reset, and upgrading a first-version database.
 
 Code layout:
-- `server.js`: starts the app, creates the first admin
+- `server.js`: starts the app, creates the first admin, applies `ADMIN_RESET_PASSWORD`
 - `src/app.js`: all API routes and access rules
 - `src/db.js`: database schema and migrations
 - `src/auth.js`: passwords and PINs (scrypt), PIN rules, sessions, login rate limit
@@ -167,6 +185,7 @@ Code layout:
 - `src/backup.js`: nightly backups and sending them off the server
 - `src/reports.js`: the Reports page numbers
 - `src/sheet.js`, `src/sheet-core.js`: reading .xlsx and .csv files (no outside package)
+- `src/xlsx.js`: writing the Excel download (no outside package)
 - `src/import.js`, `src/import-core.js`: Excel import; the `-core` files also run in the preview page
 - `src/push.js`: reminders on the phone (Web Push: VAPID signing and message encryption, no outside package)
 - `public/`: the web app (plain HTML, CSS and JavaScript, no build step)

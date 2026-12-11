@@ -27,6 +27,7 @@ const { createBackups } = require('./backup');
 const { registerReports } = require('./reports');
 const { registerImport } = require('./import');
 const { createReminders } = require('./push');
+const { workbook } = require('./xlsx');
 const U = require('./util');
 const { HttpError, str } = U;
 
@@ -1304,7 +1305,40 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   // =========================================================
   // Export & backup (admin)
   // =========================================================
-  api.get('/export/leads.csv', requireAdmin, (req, res) => {
+  // The same columns go into the CSV and the Excel file. [field, heading, Excel type, Excel width]
+  const EXPORT_COLS = [
+    ['id', 'ID', 'number', 7],
+    ['business_name', 'Business', 'text', 28],
+    ['business_type', 'Type', 'text', 14],
+    ['outlets', 'Outlets', 'number', 8],
+    ['status', 'Status', 'text', 16],
+    ['stage_since', 'In stage since', 'date', 13],
+    ['quote_amount', 'Quotation amount (Rs)', 'money', 14],
+    ['lost_reason', 'Not interested reason', 'text', 22],
+    ['city', 'City', 'text', 14],
+    ['area', 'Area', 'text', 16],
+    ['sub_area', 'Sub-area / road', 'text', 18],
+    ['address', 'Shop no. / building', 'text', 20],
+    ['owner_name', 'Owner', 'text', 18],
+    ['owner_mobile', 'Owner mobile', 'text', 14],
+    ['manager_name', 'Manager', 'text', 18],
+    ['manager_mobile', 'Manager mobile', 'text', 14],
+    ['staff_name', 'Staff', 'text', 18],
+    ['staff_mobile', 'Staff mobile', 'text', 14],
+    ['business_mobile', 'Business number', 'text', 14],
+    ['next_followup_date', 'Next follow-up', 'date', 13],
+    ['next_followup_time', 'Follow-up time', 'text', 10],
+    ['next_followup_type', 'Follow-up type', 'text', 10],
+    ['next_followup_note', 'Follow-up note', 'text', 30],
+    ['last_contact_date', 'Last contact', 'date', 13],
+    ['last_comment', 'Last comment', 'text', 40],
+    ['salesperson', 'Salesperson', 'text', 18],
+    ['created_date', 'Added on', 'date', 13],
+    ['latitude', 'Latitude', 'number', 11],
+    ['longitude', 'Longitude', 'number', 11],
+  ];
+
+  function exportLeads(req) {
     const scope = leadScope(req);
     const rows = db
       .prepare(
@@ -1312,38 +1346,20 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
          WHERE ${scope.sql} ORDER BY l.created_at`
       )
       .all(...scope.params);
-    const cols = [
-      ['id', 'ID'],
-      ['business_name', 'Business'],
-      ['business_type', 'Type'],
-      ['outlets', 'Outlets'],
-      ['status', 'Status'],
-      ['stage_since', 'In stage since'],
-      ['quote_amount', 'Quotation amount (Rs)'],
-      ['lost_reason', 'Not interested reason'],
-      ['city', 'City'],
-      ['area', 'Area'],
-      ['sub_area', 'Sub-area / road'],
-      ['address', 'Shop no. / building'],
-      ['owner_name', 'Owner'],
-      ['owner_mobile', 'Owner mobile'],
-      ['manager_name', 'Manager'],
-      ['manager_mobile', 'Manager mobile'],
-      ['staff_name', 'Staff'],
-      ['staff_mobile', 'Staff mobile'],
-      ['business_mobile', 'Business number'],
-      ['next_followup_date', 'Next follow-up'],
-      ['next_followup_time', 'Follow-up time'],
-      ['next_followup_type', 'Follow-up type'],
-      ['next_followup_note', 'Follow-up note'],
-      ['last_contact_date', 'Last contact'],
-      ['last_comment', 'Last comment'],
-      ['salesperson', 'Salesperson'],
-      ['created_date', 'Added on'],
-      ['latitude', 'Latitude'],
-      ['longitude', 'Longitude'],
-    ];
     for (const r of rows) r.status = STATUS_LABELS[r.status] || r.status;
+    return rows;
+  }
+
+  // Who the file covers, for the activity log: the whole team or one salesperson.
+  function exportWho(req) {
+    const owner = ownerFilter(req);
+    if (!owner) return '';
+    const u = db.prepare('SELECT name FROM users WHERE id = ?').get(owner);
+    return u ? ` (${u.name}'s leads)` : '';
+  }
+
+  api.get('/export/leads.csv', requireAdmin, (req, res) => {
+    const rows = exportLeads(req);
     const cell = (v) => {
       if (v == null) return '';
       let s = String(v);
@@ -1351,12 +1367,77 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       if (/^[=@\t\r]/.test(s) || (/^[+-]/.test(s) && /[^\d+\-\s]/.test(s))) s = "'" + s;
       return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const lines = [cols.map((c) => c[1]).join(',')];
-    for (const r of rows) lines.push(cols.map((c) => cell(r[c[0]])).join(','));
-    audit(req.user.id, 'export.csv', `Downloaded ${rows.length} lead${rows.length === 1 ? '' : 's'} as a spreadsheet`);
+    const lines = [EXPORT_COLS.map((c) => c[1]).join(',')];
+    for (const r of rows) lines.push(EXPORT_COLS.map((c) => cell(r[c[0]])).join(','));
+    audit(req.user.id, 'export.csv', `Downloaded ${rows.length} lead${rows.length === 1 ? '' : 's'} as CSV${exportWho(req)}`);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="rite-crm-leads-${U.today()}.csv"`);
     res.send('﻿' + lines.join('\r\n'));
+  });
+
+  const KIND_LABELS = { visit: 'Visit', call: 'Call', note: 'Note' };
+  const MET_LABELS = { owner: 'Owner', manager: 'Manager', staff: 'Staff', other: 'Other' };
+
+  // An Excel file with two sheets: the leads, and every visit and call on them.
+  api.get('/export/leads.xlsx', requireAdmin, (req, res) => {
+    const leads = exportLeads(req);
+    const scope = leadScope(req);
+    const visits = db
+      .prepare(
+        `SELECT i.date, i.kind, l.business_name, l.city, l.area, i.met_with, i.met_name, i.comment,
+           i.status_after, i.next_followup_date, i.next_followup_type, u.name AS by_name, i.lead_id
+         FROM interactions i JOIN leads l ON l.id = i.lead_id JOIN users u ON u.id = i.user_id
+         WHERE ${scope.sql} ORDER BY i.date, i.id`
+      )
+      .all(...scope.params);
+    const file = workbook([
+      {
+        name: 'Leads',
+        columns: EXPORT_COLS.map(([, header, type, width]) => ({ header, type, width })),
+        rows: leads.map((r) => EXPORT_COLS.map((c) => r[c[0]])),
+      },
+      {
+        name: 'Visits and calls',
+        columns: [
+          { header: 'Date', type: 'date', width: 13 },
+          { header: 'Visit or call', type: 'text', width: 10 },
+          { header: 'Business', type: 'text', width: 28 },
+          { header: 'City', type: 'text', width: 14 },
+          { header: 'Area', type: 'text', width: 16 },
+          { header: 'Met', type: 'text', width: 10 },
+          { header: 'Name of person met', type: 'text', width: 18 },
+          { header: 'Comment', type: 'text', width: 50 },
+          { header: 'Stage after', type: 'text', width: 16 },
+          { header: 'Next follow-up', type: 'date', width: 13 },
+          { header: 'Follow-up type', type: 'text', width: 10 },
+          { header: 'By', type: 'text', width: 18 },
+          { header: 'Lead ID', type: 'number', width: 8 },
+        ],
+        rows: visits.map((v) => [
+          v.date,
+          KIND_LABELS[v.kind] || v.kind,
+          v.business_name,
+          v.city,
+          v.area,
+          MET_LABELS[v.met_with] || v.met_with,
+          v.met_name,
+          v.comment,
+          STATUS_LABELS[v.status_after] || v.status_after,
+          v.next_followup_date,
+          v.next_followup_type,
+          v.by_name,
+          v.lead_id,
+        ]),
+      },
+    ]);
+    audit(
+      req.user.id,
+      'export.xlsx',
+      `Downloaded ${leads.length} lead${leads.length === 1 ? '' : 's'} and ${visits.length} visit${visits.length === 1 ? '' : 's'} and calls as Excel${exportWho(req)}`
+    );
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="rite-crm-leads-${U.today()}.xlsx"`);
+    res.send(file);
   });
 
   registerReports(api, { db, requireUser, ownerFilter });
@@ -1420,4 +1501,39 @@ async function ensureAdmin(db, env = process.env, { allowDemo = false } = {}) {
   return { username, password, generated };
 }
 
-module.exports = { createApp, ensureAdmin };
+/**
+ * Way back in if the admin forgets their password: set ADMIN_RESET_PASSWORD on the server and restart.
+ * The admin named by ADMIN_USERNAME (default "admin") gets that password, is switched back on if
+ * they were switched off, and is signed out everywhere. Each value works once: a slow hash of it is
+ * kept, so leaving the variable set does not undo a password the admin changes later.
+ */
+async function resetAdminPassword(db, env = process.env, { allowDemo = false } = {}) {
+  const password = env.ADMIN_RESET_PASSWORD;
+  if (!password) return null;
+  const username = env.ADMIN_USERNAME || 'admin';
+  const used = (db.prepare("SELECT value FROM settings WHERE key = 'admin_reset_used'").get() || {}).value;
+  if (used && (await verifyPassword(password, used))) return { status: 'already_used', username };
+  try {
+    checkPasswordStrength(password, { allowDemo });
+  } catch (err) {
+    throw new Error(`ADMIN_RESET_PASSWORD: ${err.message}`);
+  }
+  const user = db.prepare("SELECT id, name FROM users WHERE username = ? AND role = 'admin'").get(username);
+  if (!user) return { status: 'no_such_admin', username };
+  const hash = await hashPassword(password);
+  const mark = await hashPassword(password);
+  db.transaction(() => {
+    db.prepare('UPDATE users SET password_hash = ?, active = 1 WHERE id = ?').run(hash, user.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('admin_reset_used', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    ).run(mark);
+    createAudit(db)(null, 'user.password_reset', `${user.name}'s password was reset from the server settings`, {
+      subject: user.id,
+    });
+  })();
+  return { status: 'reset', username };
+}
+
+module.exports = { createApp, ensureAdmin, resetAdminPassword };

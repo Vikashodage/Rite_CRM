@@ -551,6 +551,12 @@
     });
   }
   const ownerQuery = () => (ownerFilter() ? `owner=${encodeURIComponent(ownerFilter())}` : '');
+  // What a download covers, matching the "Showing" picker on the lists.
+  function exportScopeText() {
+    const id = ownerFilter();
+    const u = id && state.meta && state.meta.users && state.meta.users.find((x) => String(x.id) === id);
+    return u ? `Only ${u.name}'s leads, because the lists are set to show ${u.name}. Pick "Whole team" there to download everyone's.` : "Every salesperson's leads.";
+  }
 
   // A lead row in any list.
   function leadRow(l, { showStamp = true } = {}) {
@@ -2004,11 +2010,13 @@
           <p class="where">${u.role === 'admin' ? `Username: ${u.username}.` : `Mobile: ${fmtPhone(u.mobile)}.`}${u.city ? ` City: ${u.city}.` : ''} ${u.role === 'admin' ? 'Admin: you can see every lead.' : 'You see only the leads you added or were given.'}</p>
           ${u.role !== 'admin' && u.city ? html`<p class="small muted">Your city is set by your admin. Ask them if you move to another city.</p>` : ''}
         </div>
-        ${isAdmin() ? html`<h2 class="section-head"><span>Data</span></h2>
+        ${isAdmin() ? html`<h2 class="section-head"><span>Download leads</span></h2>
+          <p class="pad small muted export-note">${exportScopeText()} The Excel file has two sheets: the leads, and every visit and call. CSV has the leads only, for other software.</p>
           <div class="detail-actions">
-            <a class="btn secondary" href="/api/export/leads.csv${ownerFilter() ? `?owner=${ownerFilter()}` : ''}" download>Download leads (Excel CSV)</a>
-            <a class="btn secondary" href="#/backups">Backups</a>
-          </div>` : html`<h2 class="section-head"><span>My numbers</span></h2>
+            <a class="btn" href="/api/export/leads.xlsx${ownerQuery() ? `?${ownerQuery()}` : ''}" download>Excel file (.xlsx)</a>
+            <a class="btn secondary" href="/api/export/leads.csv${ownerQuery() ? `?${ownerQuery()}` : ''}" download>CSV</a>
+          </div>
+          <div class="detail-actions"><a class="btn secondary" href="#/backups">Backups</a></div>` : html`<h2 class="section-head"><span>My numbers</span></h2>
           <div class="detail-actions"><a class="btn secondary" href="#/reports">My report: visits, calls and wins</a></div>`}
         <h2 class="section-head"><span>Reminders on this phone</span></h2>
         <div class="pad push-box" id="push-box"><p class="small muted">Checking…</p></div>

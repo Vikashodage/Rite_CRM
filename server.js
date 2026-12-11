@@ -2,7 +2,7 @@
 
 const path = require('path');
 const { openDb } = require('./src/db');
-const { createApp, ensureAdmin } = require('./src/app');
+const { createApp, ensureAdmin, resetAdminPassword } = require('./src/app');
 const { TZ } = require('./src/util');
 
 async function main() {
@@ -18,6 +18,16 @@ async function main() {
       console.log('Log in and change it from the "Me" page. It will not be shown again.');
     }
     console.log('------------------------------------------------------------');
+  }
+
+  const reset = await resetAdminPassword(db);
+  if (reset) {
+    const line = {
+      reset: `The password for admin "${reset.username}" was set from ADMIN_RESET_PASSWORD. Log in with it, then remove ADMIN_RESET_PASSWORD from the server settings.`,
+      already_used: 'ADMIN_RESET_PASSWORD was already used once and changes nothing now. Remove it from the server settings.',
+      no_such_admin: `ADMIN_RESET_PASSWORD did nothing: there is no admin with the username "${reset.username}". Set ADMIN_USERNAME to the admin's username and restart.`,
+    }[reset.status];
+    console.warn(line);
   }
 
   const app = createApp({ db });
