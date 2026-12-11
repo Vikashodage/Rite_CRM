@@ -594,6 +594,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     res.json({ ok: true });
   });
 
+  // For the host's health check: answers only when the database can be read. Says nothing else.
+  api.get('/health', (req, res) => {
+    db.prepare('SELECT 1').get();
+    res.json({ ok: true });
+  });
+
   api.get('/me', requireUser, (req, res) => {
     res.json({
       user: req.user,

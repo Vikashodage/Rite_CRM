@@ -280,6 +280,12 @@ test('duplicate check warns without revealing the other lead', async () => {
   assert.equal(own.data.mine[0].business_name, 'Sharma Electricals');
 });
 
+test('health check answers without login and gives nothing away', async () => {
+  const r = await client().get('/health');
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.data, { ok: true });
+});
+
 test('salespeople cannot use admin functions', async () => {
   assert.equal((await ravi.get('/users')).status, 403);
   assert.equal((await ravi.post('/users', { name: 'x', username: 'xxx', password: 'xxxxxxxx' })).status, 403);
