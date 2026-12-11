@@ -141,11 +141,14 @@ Upgrading from the first version: the database upgrades itself on start and keep
 
 The team's phones need to reach it over HTTPS (also required for the GPS button). Any host that runs Node.js or Docker and gives you a **persistent disk** works. Without a persistent disk you lose all data on every redeploy.
 
-Example with Railway:
-1. Create a project from this GitHub repo.
-2. Add a volume mounted at `/data`.
-3. Set variables: `DB_FILE=/data/rite-crm.db`, `ADMIN_PASSWORD=<12+ characters of your own>`, `NODE_ENV=production`.
-4. Generate a domain and open it. Log in as `admin` (use the admin login link under the button).
+Example with Railway (`railway.json` sets the Dockerfile build, the health check and restarts):
+1. Create a project from this GitHub repo. Pick the region closest to the team (for India: Southeast Asia, Singapore).
+2. Add a volume mounted at `/data`. Everything lives there: the database, nightly backups, `pin-key.secret` and `push-keys.json`.
+3. Set variables: `DB_FILE=/data/rite-crm.db`, `NODE_ENV=production`, `APP_TIMEZONE=Asia/Kolkata`. Either set `ADMIN_PASSWORD` (12+ characters of your own) before the first deploy, or leave it out and read the generated password in the first deploy's log (**Deployments → View logs**, the line "Generated password").
+4. Generate a domain and open it. Log in as `admin` (use the admin login link under the button), then change the password from **My account**.
+5. Your own address, such as `crm.yourcompany.com`: **Settings → Networking → Custom domain**. Railway shows a CNAME and a TXT record; add both at whoever runs your domain's DNS. HTTPS is issued automatically once they resolve.
+
+The volume can be attached to one running copy at a time, so each deploy has a few seconds of downtime. Visits, calls, new leads and stage moves saved in those seconds wait on the phone and go through on their own.
 
 The Dockerfile works on any Docker host (a ₹500–1,000/month VPS is enough for a team of 20). Mount a volume at `/data`.
 
