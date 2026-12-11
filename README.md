@@ -40,7 +40,7 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - Five wrong PINs lock that account for 15 minutes. Each lock in a row lasts twice as long (30 minutes, 1 hour, 2 hours … up to a day), so slow guessing gets nowhere. Wrong current PINs on Change PIN count too. The admin sees "Locked" on the Team page, and setting a new PIN unlocks it straight away. A salesperson who is already logged in isn't affected by a lock.
 - The admin logs in with a username and password of at least 12 characters, because an admin account can see every lead. "Admin? Log in with username and password" is under the login button.
 - Wrong logins are also limited per device and per account across devices, including guesses sent all at once.
-- Logins last 30 days on each phone, so people rarely type their PIN. Changing a PIN or deactivating someone signs them out everywhere.
+- People stay logged in. The 30 days count from the last time the app was used, not from the login, so anyone who opens it at least once a month never has to log in again. Change it with `SESSION_DAYS` (say 60). Changing a PIN or password, the admin resetting it, or deactivating someone signs them out everywhere. Redeploys don't log anyone out: logins are kept in the database. Moving the app to a new web address does: phones keep the login per address, so everyone logs in once on the new one.
 - No SMS or OTP service is needed, so there is nothing to register and no cost per login.
 
 **Reports**

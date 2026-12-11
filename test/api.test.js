@@ -853,6 +853,34 @@ test('admin passwords: 12+ characters, no example values, not reset from the Tea
   }
 });
 
+test('staying logged in: 30 days, renewed by use, so daily users are never logged out', async () => {
+  const f = await freshServer();
+  try {
+    const login = await fetch(f.at + '/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rite-crm' },
+      body: JSON.stringify({ username: 'boss', password: 'boss-password-1' }),
+    });
+    const set = login.headers.get('set-cookie');
+    assert.match(set, /Max-Age=2592000/, 'the phone keeps the login for 30 days');
+    const cookie = set.split(';')[0];
+    const me = (extra = {}) => fetch(f.at + '/api/me', { headers: { Cookie: cookie, ...extra } });
+    const days = (n) => new Date(Date.now() + n * 864e5).toISOString();
+    const expiry = () => f.db.prepare('SELECT expires_at FROM sessions ORDER BY rowid DESC LIMIT 1').get().expires_at;
+    // Used again 29 days later (1 day left): pushed out to 30 days from now, and the phone is told so.
+    f.db.prepare('UPDATE sessions SET expires_at = ?').run(days(1));
+    const r = await me();
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('set-cookie') || '', /Max-Age=2592000/);
+    assert.ok(Date.parse(expiry()) > Date.now() + 29.9 * 864e5, 'renewed');
+    // Not used for more than 30 days: logged out.
+    f.db.prepare('UPDATE sessions SET expires_at = ?').run(days(-1));
+    assert.equal((await me()).status, 401);
+  } finally {
+    f.close();
+  }
+});
+
 test('forgotten admin password: ADMIN_RESET_PASSWORD works once, signs out, is logged', async () => {
   const f = await freshServer();
   try {
