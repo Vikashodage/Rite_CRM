@@ -1395,6 +1395,9 @@ test('reminders: 9 am summary and 15 minutes before a timed follow-up, each sent
     const late = await lead(ravi, 'Old Cafe', '9822000413', {});
     await lead(priya, 'Pune Bakery', '9822000414', {});
     f.db.prepare('UPDATE leads SET next_followup_date = ? WHERE id = ?').run(U.addDays(tomorrow, -3), late.id);
+    // Gone cold (due 40 days before the reminder day): left out of the morning counts.
+    const coldOne = await lead(ravi, 'Cold Kitchen', '9822000415', {});
+    f.db.prepare("UPDATE leads SET next_followup_date = ?, status = 'interested' WHERE id = ?").run(U.addDays(tomorrow, -40), coldOne.id);
 
     // Turning reminders on: the key, a subscription, a test message.
     const key = await ravi.get('/push/key');

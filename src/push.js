@@ -145,6 +145,7 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
   const at = /^([01]\d|2[0-3]):[0-5]\d$/.test(env.REMINDER_TIME || '') ? env.REMINDER_TIME : '09:00';
   const contact = /^(mailto:|https:)/.test(env.PUSH_CONTACT || '') ? env.PUSH_CONTACT : null;
 
+  const NOT_COLD = `(next_followup_date < @cold AND status IN ('${U.COLD_STAGES.join("', '")}'))`;
   const q = {
     upsert: db.prepare(`
       INSERT INTO push_subs (user_id, endpoint, p256dh, auth, origin, created_at)
@@ -163,10 +164,12 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
     dropFailing: db.prepare('DELETE FROM push_subs WHERE fails >= 20'),
     claim: db.prepare('INSERT OR IGNORE INTO reminders_sent (user_id, key, at) VALUES (?, ?, ?)'),
     prune: db.prepare('DELETE FROM reminders_sent WHERE at < ?'),
+    // Leads gone cold are left out: Home lists them apart, and a daily nag about them helps nobody.
     dueMine: db.prepare(`SELECT business_name, next_followup_date, next_followup_time, next_followup_type FROM leads
-      WHERE owner_id = ? AND next_followup_date <= ? ORDER BY next_followup_date, next_followup_time IS NULL, next_followup_time, id`),
+      WHERE owner_id = @owner AND next_followup_date <= @today AND NOT ${NOT_COLD}
+      ORDER BY next_followup_date, next_followup_time IS NULL, next_followup_time, id`),
     dueTeam: db.prepare(`SELECT u.name, SUM(l.next_followup_date = @today) AS today, SUM(l.next_followup_date < @today) AS late
-      FROM leads l JOIN users u ON u.id = l.owner_id WHERE l.next_followup_date <= @today
+      FROM leads l JOIN users u ON u.id = l.owner_id WHERE l.next_followup_date <= @today AND NOT ${NOT_COLD}
       GROUP BY u.id ORDER BY today + late DESC, u.name`),
     timed: db.prepare(`SELECT l.id, l.owner_id, l.business_name, l.next_followup_time AS time, l.next_followup_type AS type,
         l.next_followup_note AS note
@@ -214,7 +217,7 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
 
   function morningMessage(user, today) {
     if (user.role === 'admin') {
-      const rows = q.dueTeam.all({ today });
+      const rows = q.dueTeam.all({ today, cold: U.addDays(today, -U.COLD_DAYS) });
       const due = rows.reduce((n, r) => n + r.today, 0);
       const late = rows.reduce((n, r) => n + r.late, 0);
       if (!due && !late) return null;
@@ -225,7 +228,7 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
         tag: `day-${today}`,
       };
     }
-    const rows = q.dueMine.all(user.id, today);
+    const rows = q.dueMine.all({ owner: user.id, today, cold: U.addDays(today, -U.COLD_DAYS) });
     if (!rows.length) return null;
     const due = rows.filter((r) => r.next_followup_date === today);
     const late = rows.length - due.length;

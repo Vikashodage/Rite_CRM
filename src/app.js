@@ -70,9 +70,7 @@ const LOST_REASONS = [
   'Owner not interested',
   'No response',
 ];
-// A lead in an open stage whose follow-up was due this many days ago has gone cold.
-const COLD_DAYS = 30;
-const COLD_STAGES = ['visited', 'interested', 'quotation_sent', 'closing'];
+const { COLD_DAYS, COLD_STAGES } = U;
 const MAX_AMOUNT = 100000000; // ₹10 crore: anything bigger is a typo
 
 const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.outlets, l.status, l.city,

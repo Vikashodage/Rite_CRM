@@ -70,7 +70,7 @@ Works in any phone browser and can be added to the home screen like an app. One 
 
 **Reminders on the phone**
 - Each person turns them on once per phone: **Me → Reminders on this phone → Turn on reminders**, then Allow. "Send a test" checks it works.
-- At 9 am (`REMINDER_TIME`): "Today: 4 follow-ups, 1 overdue" with the first few shop names. Sent only if something is due. The admin gets the team's numbers per salesperson.
+- At 9 am (`REMINDER_TIME`): "Today: 4 follow-ups, 1 overdue" with the first few shop names. Sent only if something is due. Leads gone cold are left out. The admin gets the team's numbers per salesperson.
 - 15 minutes before a follow-up with a time: "Call at 4:30 pm: Sharma Sweets" with the note. Tapping it opens that lead. If the time is changed, the reminder follows the new time.
 - They arrive with the app closed. Nothing is sent twice, even if the server restarts. Deactivated people get none.
 - Android: Chrome. iPhone: only from the app added to the home screen, on iOS 16.4 or later; the Me page explains how. Needs the app on HTTPS.

@@ -109,7 +109,14 @@ function str(v, max = 200) {
   return s;
 }
 
+// A lead in an open stage before Converted whose follow-up was due more than COLD_DAYS ago has gone
+// cold: Home lists it apart from Overdue, and reminders leave it out of the overdue count.
+const COLD_DAYS = 30;
+const COLD_STAGES = ['visited', 'interested', 'quotation_sent', 'closing'];
+
 module.exports = {
+  COLD_DAYS,
+  COLD_STAGES,
   TZ,
   COUNTRY_CODE,
   today,
