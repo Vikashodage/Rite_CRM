@@ -158,14 +158,14 @@
     ['closing', ['closing', 'negotiation', 'negotiating', 'final stage', 'final discussion', 'about to close']],
     ['quotation_sent', ['quotation sent', 'quotation', 'quote sent', 'quoted', 'proposal sent', 'proposal', 'quote',
       'quotation given', 'quote given']],
-    ['interested', ['interested', 'demo given', 'demo done', 'demo', 'positive', 'follow up', 'following up', 'in progress',
-      'prospect', 'hot', 'warm', 'call back', 'callback']],
-    ['visited', ['visited', 'new', 'first visit', 'met', 'visit done', 'lead', 'open', 'fresh', 'enquiry', 'inquiry', 'cold',
-      'pending']],
+    // In follow-up (stored as 'interested'; it took in the old "Visited" stage).
+    ['interested', ['in follow up', 'in followup', 'interested', 'demo given', 'demo done', 'demo', 'positive', 'follow up',
+      'following up', 'followup', 'in progress', 'prospect', 'hot', 'warm', 'call back', 'callback', 'visited', 'new',
+      'first visit', 'met', 'visit done', 'lead', 'open', 'fresh', 'enquiry', 'inquiry', 'cold', 'pending']],
   ];
   function stageOf(v) {
     const s = norm(v);
-    if (!s) return 'visited';
+    if (!s) return 'interested';
     for (const [st, words] of STAGE_WORDS) if (st === s.replace(/ /g, '_') || words.includes(s)) return st;
     if (/\bnot\b.*\binter/.test(s)) return 'not_interested';
     return null;
@@ -332,9 +332,10 @@
       let status = stageOf(sw);
       if (sw && !stageWords.has(norm(sw))) stageWords.set(norm(sw), { value: sw, n: 0, stage: status });
       if (sw) stageWords.get(norm(sw)).n++;
-      if (sw && statusLabels[stageMap[norm(sw)]]) status = stageMap[norm(sw)];
+      const picked = stageMap[norm(sw)] === 'visited' ? 'interested' : stageMap[norm(sw)];
+      if (sw && statusLabels[picked]) status = picked;
       if (!status) row.errors.push(`Stage "${sw}" not recognised: choose what it means below`);
-      lead.status = status || 'visited';
+      lead.status = status || 'interested';
 
       const amt = amountOf(cell(r, 'quote_amount'));
       if (Number.isNaN(amt) || amt === 0 || amt > 100000000) {

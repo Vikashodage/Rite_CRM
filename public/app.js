@@ -12,6 +12,7 @@
     navToken: 0,
     navCount: 0,
     badge: 0,
+    openFolds: new Set(), // Home folds left open, kept while the app is open
   };
 
   // ------------------------------------------------------------------
@@ -41,6 +42,8 @@
   const I = {
     phone: (c) => svg('<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z"/>', c),
     chat: (c) => svg('<path d="M21 11.5a8.4 8.4 0 0 1-12.3 7.4L3 21l2.1-5.5A8.4 8.4 0 1 1 21 11.5z"/>', c),
+    // The WhatsApp mark (Simple Icons, CC0), filled, so people recognise the button.
+    wa: (c = 'icon') => new Raw(`<svg class="${c}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z"/></svg>`),
     home: (c) => svg('<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9v12h14V9"/>', c),
     list: (c) => svg('<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/>', c),
     plus: (c) => svg('<path d="M12 5v14M5 12h14"/>', c),
@@ -326,16 +329,19 @@
   }
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + 's'}`;
 
-  // Pipeline stages in order. "Converted" = deal closed, setup still to do.
-  const STAGES = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
+  // Pipeline stages in order. "Converted" = deal closed, setup still to do. 'interested' is
+  // shown as "In follow-up": it took in the old "Visited" stage, which only old history shows.
+  const STAGES = ['interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
   // The main path, shown as a progress bar on each lead. "Not interested" sits outside it.
-  const FLOW = STAGES.slice(0, 6);
+  const FLOW = STAGES.slice(0, 5);
+  // A new lead can't start as Onboarded: that comes after Converted.
+  const NEW_STAGES = STAGES.filter((s) => s !== 'onboarded');
   const LABEL = {
     kind: { visit: 'Visit', call: 'Call', note: 'Note' },
     met: { owner: 'Owner', manager: 'Manager', staff: 'Staff', other: 'Someone else' },
     status: {
       visited: 'Visited',
-      interested: 'Interested',
+      interested: 'In follow-up',
       quotation_sent: 'Quotation sent',
       closing: 'Closing',
       converted: 'Converted',
@@ -349,13 +355,16 @@
   const DEMO_LABEL = { done: 'Demo done', not_done: 'Demo not done' };
   // Follow-up times are whole hours, through the working day.
   const FOLLOWUP_HOURS = Array.from({ length: 13 }, (_, i) => `${pad2(i + 9)}:00`);
-  // The pipeline in plain groups (same as the server). Each lead still has one of the 7 stages.
+  // The pipeline as Home and the Leads tabs show it: Won and Dropped gather the finished stages.
   const GROUPS = [
-    ['follow_up', 'In follow-up', ['visited', 'interested', 'quotation_sent'], 'Visited, interested, quotation sent'],
+    ['interested', 'In follow-up', ['interested'], ''],
+    ['quotation_sent', 'Quotation sent', ['quotation_sent'], ''],
     ['closing', 'Closing', ['closing'], ''],
     ['won', 'Won', ['converted', 'onboarded'], 'Converted, onboarded'],
     ['dropped', 'Dropped', ['not_interested'], 'Not interested'],
   ];
+  // Old links and old phones may still name the stages that were merged.
+  const stageKey = (v) => ({ visited: 'interested', follow_up: 'interested' })[v] || v;
   const groupStages = (key) => (GROUPS.find((g) => g[0] === key) || [])[2] || null;
   // A city is picked from the admin's list.
   function citySelect(current) {
@@ -515,8 +524,9 @@
     $app.innerHTML = toHtml(html`
       <div class="shell">
         <header class="topbar">
-          ${back ? html`<button class="back" type="button" data-back="${back}" aria-label="Back">${I.back()}</button>` : ''}
-          <h1>${title}</h1>
+          ${back
+            ? html`<button class="back" type="button" data-back="${back}" aria-label="Back">${I.back()}</button><h1>${title}</h1>`
+            : html`<a class="brand" href="#/"><img src="/icons/icon.svg" alt="" width="30" height="30"><span>Rite CRM</span></a><h1 class="page-title">${title}</h1>`}
           ${action || ''}
         </header>
         <nav class="nav" aria-label="Main">
@@ -562,8 +572,8 @@
   function ownerPicker() {
     if (!isAdmin() || !state.meta || !state.meta.users) return '';
     const cur = ownerFilter();
-    return html`<label class="owner-pick"><span>Showing</span>
-      <select class="input" id="owner-pick">
+    return html`<label class="owner-pick"><span class="sr-only">Showing</span>
+      <select class="input" id="owner-pick" title="Whose leads to show">
         <option value="">Whole team</option>
         ${state.meta.users.filter((u) => u.active).map((u) => html`<option value="${u.id}" ${new Raw(String(u.id) === cur ? 'selected' : '')}>${u.name}${u.id === state.user.id ? ' (you)' : ''}</option>`)}
       </select></label>`;
@@ -587,18 +597,21 @@
     const pc = primaryContact(l);
     const sub = l.next_followup_note || l.last_comment || '';
     const price = l.quote_amount && PRICED.includes(l.status) ? rupeesShort(l.quote_amount) : null;
-    const meta = [place(l), outletsText(l), isAdmin() ? l.salesperson : null].filter(Boolean).join(' – ');
+    // Three lines: the shop, what's next, then stage and place. Days in stage are on the lead page,
+    // except for a lead stuck too long, which says so here too.
+    const meta = [place(l), isAdmin() && !ownerFilter() ? l.salesperson : null].filter(Boolean).join(' – ');
+    const age = stageAge(l);
+    const stuck = age && age.stuck ? html`<span class="age is-stuck" title="Days in this stage">${age.text}</span>` : '';
     return html`<li class="ledger-row ${showStamp ? dueClass(l.next_followup_date) : 'no-stamp'}">
       ${showStamp ? stamp(l.next_followup_date, l.next_followup_type, false, l.next_followup_time) : ''}
       <a class="ledger-main" href="${update ? `#/leads/${l.id}/log?kind=${l.next_followup_type === 'call' ? 'call' : 'visit'}` : reschedule ? `#/leads/${l.id}?reschedule=1` : `#/leads/${l.id}`}">
         <span class="ledger-title">${l.business_name}</span>
         ${sub ? html`<span class="ledger-sub">${sub}</span>` : ''}
-        <span class="ledger-tags">${badge(l)}${price ? html`<span class="price">${price}</span>` : ''}</span>
-        <span class="ledger-meta">${meta || (l.business_type || '')}</span>
+        <span class="ledger-meta">${badge(l, { age: false })}${stuck}${price ? html`<span class="price">${price}</span>` : ''}<span class="where">${meta || l.business_type || ''}</span></span>
       </a>
       <span class="row-btns">
-        ${pc && !isLandline(pc.phone) ? html`<a class="call-btn wa" href="${waHref(pc.phone)}" target="_blank" rel="noopener" aria-label="WhatsApp ${pc.name}">${I.chat()}</a>` : ''}
-        ${pc ? html`<a class="call-btn" href="${telHref(pc.phone)}" aria-label="Call ${pc.name}">${I.phone()}</a>` : ''}
+        ${pc && !isLandline(pc.phone) ? html`<a class="call-btn wa" href="${waHref(pc.phone)}" target="_blank" rel="noopener" aria-label="WhatsApp ${pc.name}">${I.wa('icon wa-mark')}</a>` : ''}
+        ${pc ? html`<a class="call-btn" href="${telHref(pc.phone)}" aria-label="Call ${pc.name}">${I.phone('icon sm')}</a>` : ''}
       </span>
       ${drop && l.next_followup_date ? html`<div class="cold-actions">
         <span class="small muted">Follow-up due ${plural(daysBetween(l.next_followup_date, today()), 'day')} ago</span>
@@ -724,7 +737,7 @@
   // Next follow-up picker shared by "new lead", "log visit" and "change date".
   function movesLine(m, when = 'this week') {
     if (!m) return '';
-    const parts = STAGES.filter((st) => st !== 'visited' && m[st]).map((st) => `${m[st]} to ${LABEL.status[st]}`);
+    const parts = STAGES.filter((st) => m[st]).map((st) => `${m[st]} to ${LABEL.status[st]}`);
     return parts.length ? `Moved ${when}: ${parts.join(', ')}.` : `No leads moved stage ${when}${when === 'this week' ? ' yet' : ''}.`;
   }
 
@@ -795,26 +808,28 @@
       ['7', 'In a week'],
       ['15', 'In 15 days'],
       ['30', 'In a month'],
+      ['pick', 'Pick a date'],
       ['none', 'No follow-up'],
     ];
     return html`<fieldset class="fieldset" data-followup>
       <legend>Next follow-up</legend>
-      <span class="hint muted small">When did they ask you to come back or call?</span>
       <div class="field">${seg('fu_quick', quick, values.fu_quick || '')}</div>
-      <div class="row-2">
-        ${field('Date', html`<input class="input" type="date" name="next_followup_date" min="${t}" value="${values.next_followup_date || ''}">`)}
-        ${field('Time', html`<select class="input" name="next_followup_time">
-          <option value="">Any time</option>
-          ${[...new Set([...FOLLOWUP_HOURS, ...(values.next_followup_time ? [values.next_followup_time] : [])])].sort().map((v) => html`<option value="${v}" ${new Raw(v === values.next_followup_time ? 'selected' : '')}>${fmtTime(v)}</option>`)}
-        </select>`)}
+      <div data-fu-date hidden>${field('Date', html`<input class="input" type="date" name="next_followup_date" min="${t}" value="${values.next_followup_date || ''}">`)}</div>
+      <div data-fu-rest>
+        <div class="row-2 fu-when">
+          ${field('Time', html`<select class="input" name="next_followup_time">
+            <option value="">Any time</option>
+            ${[...new Set([...FOLLOWUP_HOURS, ...(values.next_followup_time ? [values.next_followup_time] : [])])].sort().map((v) => html`<option value="${v}" ${new Raw(v === values.next_followup_time ? 'selected' : '')}>${fmtTime(v)}</option>`)}
+          </select>`)}
+          <div class="field"><span class="label">Visit or call</span>${seg('next_followup_type', [['visit', 'Visit'], ['call', 'Call']], values.next_followup_type || 'visit')}</div>
+        </div>
+        <div class="field">
+          <span class="label">What to do next</span>
+          <div class="step-chips">${NEXT_STEPS.map((x) => html`<button type="button" class="chip" data-step="${x}">${x}</button>`)}</div>
+          <input class="input" name="next_followup_note" maxlength="300" aria-label="What to do next" placeholder="Or type it, e.g. bring the rate card" value="${values.next_followup_note || ''}">
+        </div>
       </div>
-      <div class="field"><span class="label">Visit or call</span>${seg('next_followup_type', [['visit', 'Visit'], ['call', 'Call']], values.next_followup_type || 'visit')}</div>
-      <div class="field">
-        <span class="label">What to do next</span>
-        <div class="step-chips">${NEXT_STEPS.map((x) => html`<button type="button" class="chip" data-step="${x}">${x}</button>`)}</div>
-        <input class="input" name="next_followup_note" maxlength="300" aria-label="What to do next" placeholder="Or type it, e.g. bring the rate card" value="${values.next_followup_note || ''}">
-      </div>
-      <p class="small muted" data-fu-summary></p>
+      <p class="small muted fu-summary" data-fu-summary></p>
     </fieldset>`;
   }
   function bindFollowup(form) {
@@ -824,8 +839,22 @@
     const time = form.elements.next_followup_time;
     const note = form.elements.next_followup_note;
     const summary = qs('[data-fu-summary]', box);
+    const dateWrap = qs('[data-fu-date]', box);
+    const rest = qs('[data-fu-rest]', box);
+    const chips = qsa('input[name="fu_quick"]', box);
+    const QUICK = chips.map((r) => r.value).filter((v) => /^\d+$/.test(v));
+    // A date that none of the quick choices gives (a restored draft, say) shows as "Pick a date".
+    const pickFromDate = () => {
+      if (!date.value) return;
+      const n = String(daysBetween(today(), date.value));
+      const want = QUICK.includes(n) ? n : 'pick';
+      if (!form.elements.fu_quick.value) chips.forEach((r) => (r.checked = r.value === want));
+    };
     const update = () => {
-      const none = form.elements.fu_quick.value === 'none';
+      const choice = form.elements.fu_quick.value;
+      const none = choice === 'none';
+      dateWrap.hidden = choice !== 'pick';
+      rest.hidden = none;
       date.disabled = none;
       time.disabled = none;
       if (none) { date.value = ''; time.value = ''; }
@@ -842,23 +871,22 @@
         const isToday = date.value === today();
         const when = `${LABEL.kind[type]} ${relDay(date.value)}${time.value ? ` at ${fmtTime(time.value)}` : ''}${isToday ? '' : `, ${fmtLong(date.value)}`}.`;
         summary.textContent = isToday
-          ? `${when} It shows under Today on your home screen. The app doesn't ring an alarm, so keep it open or check it.`
-          : `${when} It shows on your home screen the day before and on the day.`;
+          ? `${when} It shows under Today on Home. The app doesn't ring, so check it.`
+          : `${when} It shows on Home the day before and on the day.`;
       }
       qsa('[data-step]', box).forEach((c) => c.setAttribute('aria-pressed', String(note.value === c.dataset.step)));
     };
-    qsa('input[name="fu_quick"]', box).forEach((r) =>
+    chips.forEach((r) =>
       r.addEventListener('change', () => {
-        if (r.value !== 'none') date.value = addDays(today(), Number(r.value));
+        if (/^\d+$/.test(r.value)) date.value = addDays(today(), Number(r.value));
         update();
         if (r.value === '0') time.focus();
+        if (r.value === 'pick') {
+          date.focus();
+          try { if (date.showPicker) date.showPicker(); } catch { /* not allowed here */ }
+        }
       })
     );
-    date.addEventListener('change', () => {
-      const n = date.value ? daysBetween(today(), date.value) : null;
-      qsa('input[name="fu_quick"]', box).forEach((r) => (r.checked = String(n) === r.value));
-      update();
-    });
     qsa('[data-step]', box).forEach((c) =>
       c.addEventListener('click', () => {
         const v = note.value.trim();
@@ -869,7 +897,9 @@
     );
     note.addEventListener('input', update);
     time.addEventListener('change', update);
-    form.addEventListener('change', update);
+    date.addEventListener('change', update);
+    form.addEventListener('change', () => { pickFromDate(); update(); });
+    pickFromDate();
     update();
   }
   function readFollowup(d) {
@@ -995,72 +1025,39 @@
     const summary = html`
       ${subject} <strong>${plural(nToday, 'follow-up')} today</strong> and <strong>${nTom} tomorrow</strong>.
       ${nLate ? html`<span class="late">${nLate === 1 ? '1 follow-up is' : `${nLate} follow-ups are`} overdue.</span>` : ''}`;
-    const did =
-      a.visits + a.calls + a.new_leads === 0
-        ? `Nothing logged yet today.`
-        : `Logged today: ${plural(a.visits, 'visit')}, ${plural(a.calls, 'call')}, ${plural(a.new_leads, 'new shop')}.`;
-    const w = d.activity.week;
-
-    const later = d.next_days.length
-      ? html`<h2 class="section-head"><span>Later this week</span><a href="#/plan">Open plan</a></h2>
-          <ul class="ledger">${d.next_days.map((x) => html`<li class="ledger-row no-stamp"><a class="ledger-main" href="#/plan?day=${x.date}"><span class="ledger-title">${fmtLong(x.date)}</span></a><span class="count small muted">${plural(x.n, 'follow-up')}</span></li>`)}</ul>`
-      : '';
-
-    const team =
-      isAdmin() && !ownerFilter() && d.team
-        ? html`<h2 class="section-head"><span>Team today</span><a href="#/team">Manage team</a></h2>
-          <div class="table-wrap"><table class="team-table">
-            <thead><tr><th scope="col">Name</th><th scope="col">Visits</th><th scope="col">Calls</th><th scope="col">New</th><th scope="col">Week visits</th><th scope="col">Due today</th><th scope="col">Overdue</th></tr></thead>
-            <tbody>${d.team.map((t) => html`<tr>
-              <td><button class="linkish" data-owner="${t.id}">${t.name}</button></td>
-              <td class="num">${t.visits_today}</td><td class="num">${t.calls_today}</td><td class="num">${t.new_today}</td>
-              <td class="num">${t.visits_week}</td><td class="num">${t.due_today}</td><td class="num ${t.overdue ? 'late' : ''}">${t.overdue}</td>
-            </tr>`)}</tbody>
-          </table></div>`
-        : '';
+    // What was logged today, small. The week and per-person numbers are in Reports and on Team.
+    const counter = (n, one, many) => html`<a href="#/reports"><span class="n">${n}</span><span class="l">${n === 1 ? one : many}</span></a>`;
+    const counts = html`<div class="today-counts" aria-label="Logged today">
+      ${counter(a.visits, 'visit', 'visits')}${counter(a.calls, 'call', 'calls')}${counter(a.new_leads, 'new shop', 'new shops')}
+      <span class="when">today</span>
+    </div>`;
+    // Lists that need a clean-up, not today's work: folded to one line each.
+    const fold = (cls, label, n, inner) => html`<details class="fold ${cls}" data-fold="${label}" ${new Raw(state.openFolds.has(label) ? 'open' : '')}>
+      <summary class="section-head"><span>${label}</span><span class="count">${n}</span></summary>${inner}</details>`;
 
     shell({
       title: 'Home',
+      action: ownerPicker(),
       tab: 'home',
       body: html`
         ${d.backup_warning ? html`<a class="warn-bar" href="#/backups">${d.backup_warning} <span class="go">Fix this</span></a>` : ''}
-        ${ownerPicker()}
         <p class="lede"><span class="date">${fmtLong(d.today)}</span>${summary}</p>
-        <p class="pad small muted">${did} This week: ${plural(w.visits, 'visit')}, ${plural(w.calls, 'call')}, ${plural(w.new_leads, 'new shop')}. <a href="#/reports">Reports</a></p>
-        ${team}
-        ${nLate ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${nLate}</span></h2>
-          <p class="pad small muted overdue-note">Tap one to write what happened and set the next follow-up.</p>${ledger(d.overdue, { update: true })}` : ''}
+        ${counts}
+        ${nLate ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${nLate}</span></h2>${ledger(d.overdue, { update: true })}` : ''}
         <h2 class="section-head is-today"><span>Today</span><span class="count">${nToday}</span></h2>
-        ${nToday ? ledger(d.due_today) : html`<p class="empty">Nothing due today. <a href="#/leads/new">Add a new visit</a></p>`}
+        ${nToday ? ledger(d.due_today) : html`<p class="empty">Nothing due today. <a href="#/leads/new">Add a new lead</a></p>`}
         <h2 class="section-head"><span>Tomorrow, ${fmtShort(d.tomorrow)}</span><span class="count">${nTom}</span></h2>
         ${nTom ? ledger(d.due_tomorrow) : html`<p class="empty">Nothing planned for tomorrow yet.</p>`}
-        ${later}
-        ${cold.length ? html`<h2 class="section-head is-cold"><span>Gone cold</span><span class="count">${cold.length}</span></h2>
-          <p class="pad small muted overdue-note">The follow-up was due more than ${d.cold_days || 30} days ago. Try once more, or mark it dropped so the lists show only live leads.</p>
-          ${ledger(cold, { update: true, drop: true })}` : ''}
-        ${noNextN ? html`<h2 class="section-head"><span>No next step</span><span class="count">${noNextN}</span></h2>
-          <p class="pad small muted overdue-note">Open leads with no follow-up date, so nobody gets reminded. Tap one to set the next follow-up.</p>
-          ${ledger(noNext, { showStamp: false, reschedule: true })}
-          ${noNextN > noNext.length ? html`<p class="pad small"><a href="#/leads?status=open&due=none">See all ${noNextN}</a></p>` : ''}` : ''}
-        <h2 class="section-head"><span>Pipeline</span><a href="#/leads">All leads</a></h2>
-        <p class="pad small muted">${movesLine(d.moves_week)}</p>
-        <ul class="pipe groups">
-          <li><a class="pipe-step s-all" href="#/leads"><span class="n">${STAGES.reduce((a, st) => a + (d.pipeline[st] || 0), 0)}</span><span class="l">All leads visited</span></a></li>
-          ${GROUPS.map(([key, label, stages, sub]) => {
-            const n = stages.reduce((a, st) => a + (d.pipeline[st] || 0), 0);
-            const v = key === 'dropped' ? 0 : stages.filter((st) => PRICED.includes(st)).reduce((a, st) => a + ((d.pipeline_value || {})[st] || 0), 0);
-            return html`<li><a class="pipe-step s-${key}" href="#/leads?status=${key}"><span class="n">${n}</span><span class="l">${label}</span>${sub ? html`<span class="sub">${sub}</span>` : ''}${v ? html`<span class="v">${rupeesShort(v)}</span>` : ''}</a></li>`;
-          })}
-        </ul>
-        ${d.lost_reasons && d.lost_reasons.length ? html`
-          <h2 class="section-head"><span>Why they said no</span><a href="#/leads?status=not_interested">See leads</a></h2>
-          <ul class="reasons">${d.lost_reasons.map((r) => html`<li><span>${r.reason}</span><span class="count">${r.n}</span></li>`)}</ul>` : ''}`,
+        ${cold.length ? fold('is-cold', 'Gone cold', cold.length, ledger(cold, { update: true, drop: true })) : ''}
+        ${noNextN ? fold('', 'No next step', noNextN, html`${ledger(noNext, { showStamp: false, reschedule: true })}
+          ${noNextN > noNext.length ? html`<p class="pad small"><a href="#/leads?status=open&due=none">See all ${noNextN}</a></p>` : ''}`) : ''}`,
     });
     bindOwnerPicker(viewDashboard);
-    on('[data-owner]', 'click', (e) => {
-      localStorage.setItem('rite.owner', e.currentTarget.dataset.owner);
-      viewDashboard();
-    });
+    // Marking one dropped redraws Home: keep the folds as they were.
+    qsa('details[data-fold]').forEach((x) => x.addEventListener('toggle', () => {
+      if (x.open) state.openFolds.add(x.dataset.fold);
+      else state.openFolds.delete(x.dataset.fold);
+    }));
     on('[data-drop]', 'click', async (e) => {
       const btn = e.currentTarget;
       const l = cold.find((x) => String(x.id) === btn.dataset.drop);
@@ -1082,6 +1079,19 @@
     });
   }
 
+  // The pipeline cards (count and money per stage), this week's moves and why leads said no.
+  function pipeView(d) {
+    const money = (stages) => stages.filter((st) => PRICED.includes(st)).reduce((a, st) => a + ((d.pipeline_value || {})[st] || 0), 0);
+    return html`<p class="pad small muted">${movesLine(d.moves_week)}</p>
+      <ul class="pipe groups">${GROUPS.map(([key, label, stages, sub]) => {
+        const n = stages.reduce((a, st) => a + (d.pipeline[st] || 0), 0);
+        const v = key === 'dropped' ? 0 : money(stages);
+        return html`<li><a class="pipe-step s-${key}" href="#/leads?status=${key}"><span class="n">${n}</span><span class="l">${label}</span>${sub ? html`<span class="sub">${sub}</span>` : ''}${v ? html`<span class="v">${rupeesShort(v)}</span>` : ''}</a></li>`;
+      })}</ul>
+      ${d.lost_reasons && d.lost_reasons.length ? html`<h3 class="sub-head">Why they said no</h3>
+        <ul class="reasons">${d.lost_reasons.map((r) => html`<li><span>${r.reason}</span><span class="count">${r.n}</span></li>`)}</ul>` : ''}`;
+  }
+
   // ------------------------------------------------------------------
   // Leads list
   // ------------------------------------------------------------------
@@ -1089,7 +1099,7 @@
     const token = state.navToken;
     const f = {
       q: params.get('q') || '',
-      status: params.get('status') || '',
+      status: stageKey(params.get('status') || ''),
       city: params.get('city') || '',
       area: params.get('area') || '',
       due: params.get('due') || '',
@@ -1110,9 +1120,13 @@
 
     shell({
       title: 'Leads',
+      action: ownerPicker(),
       tab: 'leads',
       body: html`
-        ${ownerPicker()}
+        <details class="fold pipe-fold" id="pipe-fold" ${new Raw(localStorage.getItem('rite.pipe') === 'open' ? 'open' : '')}>
+          <summary class="section-head"><span>Pipeline</span><span class="small muted" data-pipe-sum></span></summary>
+          <div data-pipe-body><p class="empty">Loading…</p></div>
+        </details>
         <form class="toolbar" id="filters" role="search">
           <label class="search"><span class="sr-only">Search</span><input class="input" type="search" name="q" value="${f.q}" placeholder="Search shop, person, area or number" autocomplete="off"></label>
           ${isAdmin() ? html`<label><span class="sr-only">City</span><select class="input" name="city">
@@ -1126,13 +1140,32 @@
           </select></label>
         </form>
         <div class="stage-tabs" role="group" aria-label="Stage">
-          ${[['', 'All'], ...GROUPS.map((g) => [g[0], g[1]]), ...(STAGES.includes(f.status) ? [[f.status, LABEL.status[f.status]]] : f.status === 'open' ? [['open', 'Open']] : [])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
+          ${[['', 'All'], ...GROUPS.map((g) => [g[0], g[1]]), ...(STAGES.includes(f.status) && !groupStages(f.status) ? [[f.status, LABEL.status[f.status]]] : f.status === 'open' ? [['open', 'Open']] : [])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
         </div>
         <div class="chips" role="group" aria-label="Follow-up">
           ${dueChips.map(([v, l]) => html`<button type="button" class="chip" data-due="${v}" aria-pressed="${f.due === v}">${l}</button>`)}
         </div>
         <div id="leads-results" aria-live="polite"><p class="empty">Loading…</p></div>`,
     });
+
+    // The pipeline in money and moves, loaded only when opened (it is Home's data).
+    const pipeFold = qs('#pipe-fold');
+    let pipeLoaded = false;
+    const loadPipe = async () => {
+      localStorage.setItem('rite.pipe', pipeFold.open ? 'open' : '');
+      if (!pipeFold.open || pipeLoaded) return;
+      pipeLoaded = true;
+      try {
+        const d = await api('GET', '/dashboard?' + ownerQuery());
+        if (token !== state.navToken) return;
+        qs('[data-pipe-body]').innerHTML = toHtml(pipeView(d));
+      } catch (err) {
+        pipeLoaded = false;
+        qs('[data-pipe-body]').innerHTML = toHtml(html`<p class="empty">${err.message}</p>`);
+      }
+    };
+    pipeFold.addEventListener('toggle', loadPipe);
+    loadPipe();
 
     async function refresh() {
       const my = ++seq;
@@ -1283,8 +1316,8 @@
         <div id="reschedule-wrap"></div>
         ${contacts.length ? html`<ul class="contacts">${contacts.map(([role, name, phone]) => html`<li class="contact">
             <div class="who"><strong>${name || role}</strong><span>${name ? role : ''}${name && phone ? ', ' : ''}${fmtPhone(phone)}</span></div>
-            ${phone && !isLandline(phone) ? html`<a class="call-btn wa" href="${waHref(phone)}" target="_blank" rel="noopener" aria-label="WhatsApp ${name || role}">${I.chat()}</a>` : ''}
-            ${phone ? html`<a class="call-btn" href="${telHref(phone)}" aria-label="Call ${name || role}">${I.phone()}</a>` : ''}
+            ${phone && !isLandline(phone) ? html`<a class="call-btn wa" href="${waHref(phone)}" target="_blank" rel="noopener" aria-label="WhatsApp ${name || role}">${I.wa('icon wa-mark')}</a>` : ''}
+            ${phone ? html`<a class="call-btn" href="${telHref(phone)}" aria-label="Call ${name || role}">${I.phone('icon sm')}</a>` : ''}
           </li>`)}</ul>` : ''}
         <div class="detail-actions">
           <a class="btn" href="#/leads/${l.id}/log">Log visit or call</a>
@@ -1358,7 +1391,7 @@
       </form>`);
       const form = qs('#resched-form');
       bindFollowup(form);
-      form.elements.next_followup_date.focus();
+      qs('input[name="fu_quick"]', form).focus();
       on('#resched-cancel', 'click', () => (wrap.innerHTML = ''));
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -1420,10 +1453,11 @@
     const carried = !editing && sameCity ? mine.last_area || '' : '';
     const typeChoice = !l.business_type ? '' : m.business_types.includes(l.business_type) ? l.business_type : 'Other';
 
-    const person = (role, key) => html`<div class="person">
+    const person = (role, key) => html`<div class="person" data-role-row="${key}">
       ${field(`${role} name`, html`<input class="input" name="${key}_name" maxlength="100" autocomplete="off" value="${l[key + '_name'] || ''}">`)}
       ${field(`${role} mobile`, html`<input class="input" type="tel" inputmode="tel" name="${key}_mobile" maxlength="20" autocomplete="off" value="${l[key + '_mobile'] || ''}">`)}
     </div>`;
+    const businessPhone = field('Business number', html`<input class="input" type="tel" inputmode="tel" name="business_mobile" maxlength="20" autocomplete="off" placeholder="Shop or office phone" value="${l.business_mobile || ''}">`);
 
     const assign = isAdmin() && !editing
       ? html`<fieldset class="fieldset"><legend>Salesperson</legend>
@@ -1431,55 +1465,91 @@
         </fieldset>`
       : '';
 
-    const business = html`<fieldset class="fieldset">
-      <legend>Business</legend>
+    const nameAndType = html`
       ${field('Business name', html`<input class="input" name="business_name" maxlength="150" required autocomplete="off" value="${l.business_name || ''}">`, { required: true })}
       <div class="field"><span class="label">Type of business <span class="req" aria-hidden="true">*</span></span>
         ${seg('type_choice', [...m.business_types.map((t) => [t, t]), ['Other', 'Other']], typeChoice)}</div>
-      <div data-other>${field('What kind of business?', html`<input class="input" name="type_other" list="dl-other-types" maxlength="80" autocomplete="off" placeholder="e.g. Bakery, Bar, Cloud kitchen" value="${typeChoice === 'Other' ? l.business_type : ''}">`, { required: true })}</div>
-      ${field('Number of outlets', html`<input class="input input-short" type="number" name="outlets" min="1" max="9999" step="1" inputmode="numeric" placeholder="1" value="${l.outlets || ''}">`, { hint: 'How many branches they have. Use "Most outlets" on the Leads screen to see the biggest first.' })}
-      ${editing ? html`<input type="hidden" name="status" value="${l.status}">${stageExtras(l)}
-        <p class="hint">To change the stage, use "Move to…" on the lead page, so the reason is kept in history.</p>` : ''}
-    </fieldset>`;
+      <div data-other>${field('What kind of business?', html`<input class="input" name="type_other" list="dl-other-types" maxlength="80" autocomplete="off" placeholder="e.g. Bakery, Bar, Cloud kitchen" value="${typeChoice === 'Other' ? l.business_type : ''}">`, { required: true })}</div>`;
+    const outlets = field('Number of outlets', html`<input class="input input-short" type="number" name="outlets" min="1" max="9999" step="1" inputmode="numeric" placeholder="1" value="${l.outlets || ''}">`, { hint: 'How many branches they have.' });
+    const cityField = cityLocked
+      ? (editing ? html`<p class="field city-line"><span class="label">City</span>${state.user.city} <span class="small muted">(set by your admin)</span></p>` : '')
+      : field('City', citySelect(startCity), { required: true, hint: (m.cities || []).length ? '' : 'Add your cities on Team, under Cities.' });
+    const areaInput = html`<input class="input" name="area" list="dl-areas" maxlength="120" required autocomplete="off" placeholder="e.g. Powai" value="${editing ? l.area || '' : carried}">`;
+    const roadInput = html`<input class="input" name="sub_area" list="dl-subareas" maxlength="150" required autocomplete="off" placeholder="e.g. LBS Road" value="${l.sub_area || ''}">`;
+    const address = field('Shop no., building or landmark', html`<input class="input" name="address" maxlength="300" autocomplete="off" value="${l.address || ''}">`);
 
-    const area = html`<fieldset class="fieldset">
-      <legend>Area</legend>
-      ${cityLocked
-        ? html`<p class="field city-line"><span class="label">City</span>${state.user.city} <span class="small muted">(set by your admin)</span></p>`
-        : field('City', citySelect(startCity), { required: true, hint: (m.cities || []).length ? '' : 'Add your cities on Team, under Cities.' })}
-      ${field('Main area', html`<input class="input" name="area" list="dl-areas" maxlength="120" required autocomplete="off" placeholder="e.g. Powai, Thane, Mulund" value="${editing ? l.area || '' : carried}">`, { required: true, hint: carried ? 'Same as your last lead. Change it if you have moved to another area.' : '' })}
-      ${field('Sub-area or road', html`<input class="input" name="sub_area" list="dl-subareas" maxlength="150" required autocomplete="off" placeholder="e.g. Hiranandani Gardens, LBS Road" value="${l.sub_area || ''}">`, { required: true })}
-      ${field('Shop no., building or landmark', html`<input class="input" name="address" maxlength="300" autocomplete="off" value="${l.address || ''}">`)}
-      ${geoBlock(l.latitude, l.longitude)}
-    </fieldset>`;
-
-    const met = editing
-      ? ''
-      : html`<fieldset class="fieldset"><legend>Whom did you meet? <span class="req" aria-hidden="true">*</span></legend>
+    let sections;
+    if (editing) {
+      sections = html`
+        <fieldset class="fieldset">
+          <legend>Business</legend>
+          ${nameAndType}
+          ${outlets}
+          <input type="hidden" name="status" value="${l.status}">${stageExtras(l)}
+          <p class="hint">To change the stage, use "Move to…" on the lead page, so the reason is kept in history.</p>
+        </fieldset>
+        <fieldset class="fieldset">
+          <legend>Area</legend>
+          ${cityField}
+          ${field('Main area', areaInput, { required: true })}
+          ${field('Sub-area or road', roadInput, { required: true })}
+          ${address}
+          ${geoBlock(l.latitude, l.longitude)}
+        </fieldset>
+        <fieldset class="fieldset">
+          <legend>Contact numbers</legend>
+          <span class="hint muted small">Keep at least one number.</span>
+          ${person('Owner', 'owner')}
+          ${person('Manager', 'manager')}
+          ${person('Staff', 'staff')}
+          ${businessPhone}
+          <div id="dupes"></div>
+        </fieldset>`;
+    } else {
+      sections = html`
+        <fieldset class="fieldset">
+          <legend>Business</legend>
+          ${nameAndType}
+          ${cityField}
+          <div class="row-2">
+            ${field('Main area', areaInput, { required: true })}
+            ${field('Road or sub-area', roadInput, { required: true })}
+          </div>
+          ${carried ? html`<span class="hint muted small">Area is the same as your last lead.</span>` : ''}
+        </fieldset>
+        <fieldset class="fieldset">
+          <legend>Person you met <span class="req" aria-hidden="true">*</span></legend>
           <div class="field">${seg('met_with', MET_OPTIONS, '')}</div>
-          <div class="field"><span class="label">Demo <span class="req" data-demo-req aria-hidden="true">*</span></span>${seg('demo', DEMO_OPTIONS, '')}</div></fieldset>`;
-
-    const contacts = html`<fieldset class="fieldset">
-      <legend>Contact numbers</legend>
-      <span class="hint muted small">Add at least one number. If they won't give a personal number, add the business number.</span>
-      ${person('Owner', 'owner')}
-      ${person('Manager', 'manager')}
-      ${person('Staff', 'staff')}
-      ${field('Business number', html`<input class="input" type="tel" inputmode="tel" name="business_mobile" maxlength="20" autocomplete="off" placeholder="Shop or office phone" value="${l.business_mobile || ''}">`)}
-      <div id="dupes"></div>
-    </fieldset>`;
-
-    const visit = editing
-      ? ''
-      : html`<fieldset class="fieldset">
+          <div class="row-2">
+            ${field('Name', html`<input class="input" name="met_name" maxlength="100" autocomplete="off">`)}
+            ${field('Mobile', html`<input class="input" type="tel" inputmode="tel" name="met_mobile" maxlength="20" autocomplete="off">`)}
+          </div>
+          <details class="more" id="more-numbers">
+            <summary>Add another number</summary>
+            ${person('Owner', 'owner')}
+            ${person('Manager', 'manager')}
+            ${person('Staff', 'staff')}
+            ${businessPhone}
+          </details>
+          <div id="dupes"></div>
+        </fieldset>
+        <fieldset class="fieldset">
           <legend>This visit</legend>
-          <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], 'visit')}</div>
-          ${isAdmin() ? field('Date of this visit', html`<input class="input" type="date" name="visit_date" min="${addDays(today(), -EARLIEST_DAYS)}" max="${today()}" value="${today()}">`, { hint: 'Typing in an old record? Pick the day of the visit. The lead counts as added on that day.' }) : ''}
-          ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required placeholder="e.g. Interested, wants a demo next week. Currently using another software."></textarea>`, { required: true })}
-          <div class="field"><span class="label">How interested are they?</span>${seg('status', [['visited', 'Not sure yet'], ['interested', 'Interested'], ['quotation_sent', 'Quotation sent'], ['closing', 'Closing'], ['converted', 'Converted'], ['not_interested', 'Not interested']], 'visited')}</div>
+          ${isAdmin() ? field('Date of this visit', html`<input class="input" type="date" name="visit_date" min="${addDays(today(), -EARLIEST_DAYS)}" max="${today()}" value="${today()}">`, { hint: 'Typing in an old record? Pick the day of the visit.' }) : ''}
+          <div class="field"><span class="label">Demo <span class="req" data-demo-req aria-hidden="true">*</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>
+          ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required placeholder="e.g. Wants a demo next week. Using another software now."></textarea>`, { required: true })}
+          <div class="field"><span class="label">Stage</span>${seg('status', NEW_STAGES.map((s) => [s, LABEL.status[s]]), 'interested')}</div>
           ${stageExtras()}
         </fieldset>
-        ${followupBlock()}`;
+        ${followupBlock()}
+        <details class="fieldset more more-details" id="more-details">
+          <summary>More details <span class="muted small">outlets, shop no., map pin, phone call</span></summary>
+          ${outlets}
+          ${address}
+          <div class="field">${geoBlock(l.latitude, l.longitude)}</div>
+          <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], 'visit')}</div>
+        </details>`;
+    }
 
     shell({
       title: editing ? 'Edit lead' : 'New lead',
@@ -1490,7 +1560,7 @@
           <datalist id="dl-areas"></datalist>
           <datalist id="dl-subareas"></datalist>
           <datalist id="dl-other-types">${(m.other_types || []).map((t) => html`<option value="${t}">`)}</datalist>
-          ${assign}${business}${area}${met}${contacts}${visit}
+          ${assign}${sections}
           <div class="form-actions">
             <button class="btn" type="submit">${editing ? 'Save changes' : 'Save lead'}</button>
           </div>
@@ -1534,11 +1604,35 @@
     bindGeo(form);
     bindFollowup(form);
     bindStageExtras(form, l.quote_amount || null);
+    // New lead: the person met gets the top name and number; other numbers stay folded away.
+    const ROLES = MET_OPTIONS.map(([k]) => k);
+    const syncPeople = () => {
+      if (editing) return;
+      const met = el.met_with.value;
+      ROLES.forEach((r) => {
+        const row = qs(`[data-role-row="${r}"]`, form);
+        const hide = r === met;
+        // Typed under "Add another number" before choosing whom you met: bring it up.
+        if (hide && !row.hidden) {
+          if (!el.met_name.value && el[`${r}_name`].value) { el.met_name.value = el[`${r}_name`].value; el[`${r}_name`].value = ''; }
+          if (!el.met_mobile.value && el[`${r}_mobile`].value) { el.met_mobile.value = el[`${r}_mobile`].value; el[`${r}_mobile`].value = ''; }
+        }
+        row.hidden = hide;
+      });
+    };
+    form.addEventListener('change', syncPeople);
+    syncPeople();
     const clearDraft = editing ? () => {} : draftKeep(form, 'new-lead');
     bindDemoReq(form);
+    if (!editing) {
+      // Restored or typed values in a fold: show them.
+      const filled = (names) => names.some((n) => el[n] && el[n].value && !el[n].closest('[hidden]'));
+      if (filled(['owner_name', 'owner_mobile', 'manager_name', 'manager_mobile', 'staff_name', 'staff_mobile', 'business_mobile'])) qs('#more-numbers').open = true;
+      if (filled(['outlets', 'address', 'latitude']) || el.kind.value === 'call') qs('#more-details').open = true;
+    }
 
     // Warn about numbers that are already in the system.
-    const PHONES = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
+    const PHONES = [...(editing ? [] : ['met_mobile']), 'owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
     const checkDupes = async () => {
       const phones = PHONES.map((k) => el[k].value.trim()).filter((p) => p.replace(/\D/g, '').length >= 7);
       const box = qs('#dupes');
@@ -1566,7 +1660,7 @@
       if (!cityLocked && !d.city) missing.push('city');
       if (!d.area) missing.push('main area');
       if (!d.sub_area) missing.push('sub-area or road');
-      if (!editing && !d.met_with) missing.push('whom you met');
+      if (!editing && !d.met_with) missing.push('who you met (Owner, Manager or Staff)');
       if (!editing && demoMissing(d)) missing.push('whether you gave a demo');
       if (!PHONES.some((k) => d[k])) missing.push('at least one phone number');
       const stageIssue = stageProblem(d);
@@ -1578,6 +1672,11 @@
       }
       if (missing.length) return showError(form, new Error(`Please add ${missing.join(', ')}.`));
 
+      // The person met fills their own role's name and number.
+      if (!editing && d.met_with) {
+        d[`${d.met_with}_name`] = d.met_name || d[`${d.met_with}_name`] || '';
+        d[`${d.met_with}_mobile`] = d.met_mobile || d[`${d.met_with}_mobile`] || '';
+      }
       const lead = {
         business_name: d.business_name,
         business_type: d.type_choice === 'Other' ? d.type_other : d.type_choice,
@@ -1642,16 +1741,19 @@
   async function viewLog(params, id) {
     const token = state.navToken;
     loading('Log visit or call', 'leads');
-    const { lead: l } = await api('GET', `/leads/${id}`);
+    const { lead: l, interactions = [] } = await api('GET', `/leads/${id}`);
     if (token !== state.navToken) return;
     const kind = params.get('kind') === 'call' ? 'call' : 'visit';
+    // Most often it's the same person as last time.
+    const lastMet = interactions.find((i) => i.met_with) || null;
+    const metWith = lastMet ? lastMet.met_with : ['owner', 'manager', 'staff'].find((r) => l[`${r}_name`] || l[`${r}_mobile`]) || '';
+    const metName = (lastMet && lastMet.met_name) || (metWith ? l[`${metWith}_name`] || '' : '');
     // Opened from an overdue or today's follow-up: say what was planned.
     const due = l.next_followup_date && l.next_followup_date <= today() ? l.next_followup_date : null;
     const dueBox = due
       ? html`<div class="${due < today() ? 'error-box' : 'warn-box'} due-box">
           <strong>${due < today() ? `Follow-up was due ${fmtLong(due)}` : 'Follow-up due today'}</strong><br>
           ${LABEL.kind[l.next_followup_type || 'visit']}${l.next_followup_time ? ` at ${fmtTime(l.next_followup_time)}` : ''}${l.next_followup_note ? `: ${l.next_followup_note}` : ''}.
-          <span class="due-help">Write what happened below. It goes into the history and sets the next follow-up.</span>
           <span class="due-links"><a href="#/leads/${l.id}">See the lead</a><a href="#/leads/${l.id}?reschedule=1">Not done yet? Change the date</a></span>
         </div>`
       : '';
@@ -1666,14 +1768,18 @@
           <fieldset class="fieldset">
             <legend>What happened</legend>
             <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], kind)}</div>
-            ${field('Date', html`<input class="input" type="date" name="date" min="${addDays(today(), -EARLIEST_DAYS)}" max="${today()}" value="${today()}">`)}
+            <div class="field date-pick">
+              <span class="label">Date</span>
+              <span class="date-now" data-date-now>Today, ${fmtShort(today())} <button type="button" class="linkish" data-date-change>Change</button></span>
+              <input class="input" type="date" name="date" aria-label="Date" min="${addDays(today(), -EARLIEST_DAYS)}" max="${today()}" value="${today()}" hidden>
+            </div>
             <p class="warn-box older-note" hidden>Older than the last visit or call (${l.last_contact_date ? fmtLong(l.last_contact_date) : ''}). It goes into the history on its date. The stage and the next follow-up stay as they are.</p>
-            <div class="field"><span class="label">Whom did you meet?</span>${seg('met_with', MET_OPTIONS, '')}</div>
-            ${field('Their name', html`<input class="input" name="met_name" maxlength="100">`)}
+            <div class="field"><span class="label">Person you met</span>${seg('met_with', MET_OPTIONS, metWith)}</div>
+            ${field('Their name', html`<input class="input" name="met_name" maxlength="100" autocomplete="off" value="${metName}">`)}
             <div class="field"><span class="label">Demo <span class="req" data-demo-req aria-hidden="true">*</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>
             ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required></textarea>`, { required: true })}
             <div data-now-only>
-              <div class="field"><span class="label">Stage</span>${seg('status', STAGES.map((st) => [st, LABEL.status[st]]), l.status)}</div>
+              <div class="field"><span class="label">Stage</span>${seg('status', STAGES.map((st) => [st, LABEL.status[st]]), stageKey(l.status))}</div>
               ${stageExtras(l)}
             </div>
             <div data-geo-wrap>${geoBlock()}</div>
@@ -1689,9 +1795,16 @@
     bindStageExtras(form, l.quote_amount || null);
     const clearDraft = draftKeep(form, `log-${id}`);
     const names = { owner: l.owner_name, manager: l.manager_name, staff: l.staff_name };
+    let autoName = form.elements.met_name.value;
     on('input[name="met_with"]', 'change', (e) => {
-      if (names[e.target.value] && !form.elements.met_name.value) form.elements.met_name.value = names[e.target.value];
+      const nm = form.elements.met_name;
+      // Replace the name only if it was filled in for them, not typed.
+      if (!nm.value || nm.value === autoName) { nm.value = names[e.target.value] || ''; autoName = nm.value; }
     });
+    // The date is today unless they change it.
+    const dateIn = form.elements.date;
+    const showDate = () => { qs('[data-date-now]', form).hidden = true; dateIn.hidden = false; };
+    on('[data-date-change]', 'click', () => { showDate(); dateIn.focus(); try { if (dateIn.showPicker) dateIn.showPicker(); } catch { /* not allowed here */ } });
     // Filling in an old record: dated before the last visit, it changes neither stage nor follow-up,
     // and where the phone is now says nothing about it.
     const isOlder = () => !!(l.last_contact_date && form.elements.date.value && form.elements.date.value < l.last_contact_date);
@@ -1708,6 +1821,8 @@
     };
     on('input[name="date"]', 'change', syncDate);
     on('input[name="date"]', 'input', syncDate);
+    form.addEventListener('change', () => { if (dateIn.value !== today()) showDate(); });
+    if (dateIn.value !== today()) showDate();
     syncDate();
 
     // Repeat the price in history only when it changes or the stage moves to a priced one.
@@ -1771,9 +1886,9 @@
 
     shell({
       title: 'Plan',
+      action: ownerPicker(),
       tab: 'plan',
       body: html`
-        ${ownerPicker()}
         <div class="strip-nav">
           ${from > t ? html`<a href="${link({ from: addDays(from, -14) < t ? '' : addDays(from, -14) })}">Earlier</a>` : html`<span></span>`}
           <span class="small muted">${fmtShort(d.from)} to ${fmtShort(d.to)}</span>
@@ -1805,8 +1920,19 @@
     if (!isAdmin()) return go('/', { replace: true });
     const token = state.navToken;
     loading('Team', 'team');
-    const { users } = await api('GET', '/users');
+    // Today's numbers per person come with Home's data, for the whole team.
+    const [{ users }, dash] = await Promise.all([api('GET', '/users'), api('GET', '/dashboard').catch(() => null)]);
     if (token !== state.navToken) return;
+    const today_ = dash && dash.team ? html`<h2 class="section-head"><span>Team today</span><a href="#/reports">Reports</a></h2>
+      <div class="table-wrap"><table class="team-table">
+        <thead><tr><th scope="col">Name</th><th scope="col">Visits</th><th scope="col">Calls</th><th scope="col">New</th><th scope="col">Due</th><th scope="col">Overdue</th></tr></thead>
+        <tbody>${dash.team.map((t) => html`<tr>
+          <td><button class="linkish" type="button" data-owner="${t.id}">${t.name}</button></td>
+          <td class="num">${t.visits_today}</td><td class="num">${t.calls_today}</td><td class="num">${t.new_today}</td>
+          <td class="num">${t.due_today}</td><td class="num ${t.overdue ? 'late' : ''}">${t.overdue}</td>
+        </tr>`)}</tbody>
+      </table></div>
+      <p class="pad small muted">Tap a name to see Home as they see it.</p>` : '';
     const active = users.filter((u) => u.active);
     const genPw = () => {
       const a = new Uint8Array(10);
@@ -1843,6 +1969,7 @@
       action: html`<a class="topbar-action" href="#/me">My account</a>`,
       body: html`
         ${notice ? html`<div class="ok-box pad" role="status">${notice}</div>` : ''}
+        ${today_}
         <nav class="hub" aria-label="Admin tools">
           <a href="#/reports">Reports</a>
           <a href="#/import">Import from Excel</a>
@@ -1933,6 +2060,10 @@
         if (panel) panel.open = true;
       } catch (err) { toast(err.message); }
     };
+    on('[data-owner]', 'click', (e) => {
+      localStorage.setItem('rite.owner', e.currentTarget.dataset.owner);
+      go('/');
+    });
     on('[data-del-city]', 'click', (e) => {
       const c = e.currentTarget.dataset.delCity;
       if (!confirm(`Take ${c} off the city list? Leads already in ${c} keep it.`)) return;
@@ -2733,8 +2864,8 @@
       title,
       tab,
       back: admin ? '/team' : '/me',
+      action: ownerPicker(),
       body: html`
-        ${ownerPicker()}
         <form class="filters pad" id="range-form">
           ${seg('range', REPORT_RANGES, r0.range)}
           ${r0.range === 'custom' ? html`<div class="date-pair">
@@ -2777,7 +2908,7 @@
 
         <h2 class="section-head"><span>Leads added in these dates: how far they got</span></h2>
         ${r.funnel.added ? html`${funnelList(r.funnel)}
-          <p class="pad small muted">A lead that reached Closing also counts under Interested and Quotation sent. Recent leads have had less time to move, so compare whole months.</p>`
+          <p class="pad small muted">A lead that reached Closing also counts under Quotation sent. Recent leads have had less time to move, so compare whole months.</p>`
           : html`<p class="empty">No leads were added in these dates.</p>`}
 
         <h2 class="section-head"><span>Open quotations today</span><a href="#/leads?status=quotation_sent">See leads</a></h2>
@@ -3037,7 +3168,7 @@
     [/^\/leads\/(\d+)\/edit$/, viewLeadForm, 'Edit lead', 'leads'],
     [/^\/leads\/(\d+)\/log$/, viewLog, 'Log visit or call', 'leads'],
     [/^\/plan$/, viewPlan, 'Plan', 'plan'],
-    [/^\/team$/, viewTeam, 'Team', 'team'],
+    [/^\/team$/, () => viewTeam(), 'Team', 'team'],
     [/^\/me$/, viewMe, 'My account', 'me'],
     [/^\/quick-login$/, viewQuickLogin, 'Faster login', 'team'],
     [/^\/activity$/, viewActivity, 'Activity log', 'team'],

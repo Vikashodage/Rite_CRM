@@ -112,11 +112,20 @@ function str(v, max = 200) {
 // A lead in an open stage before Converted whose follow-up was due more than COLD_DAYS ago has gone
 // cold: Home lists it apart from Overdue, and reminders leave it out of the overdue count.
 const COLD_DAYS = 30;
-const COLD_STAGES = ['visited', 'interested', 'quotation_sent', 'closing'];
+const COLD_STAGES = ['interested', 'quotation_sent', 'closing'];
+
+// "Visited" and "Interested" were merged into one stage, In follow-up, stored as 'interested'.
+// Old phones and old history still say 'visited'; read it as the new stage.
+const OLD_STAGES = { visited: 'interested' };
+const stageKey = (v) => (v == null ? v : OLD_STAGES[v] || v);
+// The same, in SQL, for a column that may hold the old name.
+const stageSql = (col) => `(CASE ${col} WHEN 'visited' THEN 'interested' ELSE ${col} END)`;
 
 module.exports = {
   COLD_DAYS,
   COLD_STAGES,
+  stageKey,
+  stageSql,
   TZ,
   COUNTRY_CODE,
   today,

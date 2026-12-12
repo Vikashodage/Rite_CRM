@@ -97,13 +97,15 @@
     return p;
   }
 
-  const STATUSES = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
+  // 'interested' is shown as "In follow-up"; it took in the old "Visited" stage (as in src/util.js).
+  const STATUSES = ['interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
   const LABELS = {
-    visited: 'Visited', interested: 'Interested', quotation_sent: 'Quotation sent', closing: 'Closing',
+    interested: 'In follow-up', quotation_sent: 'Quotation sent', closing: 'Closing',
     converted: 'Converted', onboarded: 'Onboarded', not_interested: 'Not interested',
   };
+  const stageKey = (v) => (v === 'visited' ? 'interested' : v);
   const DONE = ['onboarded', 'not_interested'];
-  const STAGE_GROUPS = { follow_up: ['visited', 'interested', 'quotation_sent'], closing: ['closing'], won: ['converted', 'onboarded'], dropped: ['not_interested'] };
+  const STAGE_GROUPS = { follow_up: ['interested'], won: ['converted', 'onboarded'], dropped: ['not_interested'] };
   const DEMO = ['done', 'not_done'];
   const MET = ['owner', 'manager', 'staff', 'other'];
   const TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
@@ -111,7 +113,7 @@
   const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
   const LOST_REASONS = ['Price too high', 'Using another provider', 'Happy with manual / register', 'Too small', 'Not needed now', 'Owner not interested', 'No response'];
   const COLD_DAYS = 30;
-  const COLD_STAGES = ['visited', 'interested', 'quotation_sent', 'closing'];
+  const COLD_STAGES = ['interested', 'quotation_sent', 'closing'];
   function amount(v) {
     if (v === null || v === undefined || v === '') return null;
     const n = Number(String(v).replace(/[₹,\s]/g, ''));
@@ -156,7 +158,7 @@
   function blankLead(v) {
     const now = nowIso();
     return {
-      id: ++db.n.l, owner_id: null, business_name: null, business_type: null, outlets: null, status: 'visited', city: null,
+      id: ++db.n.l, owner_id: null, business_name: null, business_type: null, outlets: null, status: 'interested', city: null,
       area: null, sub_area: null, address: null, latitude: null, longitude: null, owner_name: null, owner_mobile: null,
       manager_name: null, manager_mobile: null, staff_name: null, staff_mobile: null, business_mobile: null,
       next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null,
@@ -358,7 +360,7 @@
       return n;
     });
     set('status', (v) => {
-      const s = v ? String(v) : 'visited';
+      const s = v ? stageKey(String(v)) : 'interested';
       if (!STATUSES.includes(s)) throw new E(400, 'Unknown status.');
       return s;
     });
@@ -400,6 +402,7 @@
     if (b.met_with && !MET.includes(b.met_with)) throw new E(400, 'Unknown contact person.');
     const comment = str(b.comment, 2000);
     if (!comment) throw new E(400, 'Write what they said.');
+    if (b.status) b.status = stageKey(b.status);
     if (b.status && !STATUSES.includes(b.status)) throw new E(400, 'Unknown status.');
     if (b.demo && !DEMO.includes(b.demo)) throw new E(400, 'Demo is either done or not done.');
     if (kind === 'visit' && !b.demo) throw new E(400, 'Choose Demo done or Demo not done for this visit.');
@@ -631,7 +634,7 @@
     // Counts for the stage tabs follow every filter except the stage itself.
     const stageCounts = Object.fromEntries(STATUSES.map((x) => [x, rows.filter((l) => l.status === x).length]));
     const st = q.get('status');
-    if (STATUSES.includes(st)) rows = rows.filter((l) => l.status === st);
+    if (STATUSES.includes(stageKey(st))) rows = rows.filter((l) => l.status === stageKey(st));
     else if (STAGE_GROUPS[st]) rows = rows.filter((l) => STAGE_GROUPS[st].includes(l.status));
     else if (st === 'open') rows = rows.filter((l) => !DONE.includes(l.status));
     const sorts = {
@@ -735,9 +738,9 @@
   route('POST', /^\/leads\/(\d+)\/stage$/, (q, b, id) => {
     const u = me();
     const l = getLead(id);
-    const status = b.status;
+    const status = stageKey(b.status);
     if (!STATUSES.includes(status)) throw new E(400, 'Unknown status.');
-    if (status === l.status) throw new E(400, `It is already in ${LABELS[status]}.`);
+    if (status === l.status) throw new E(400, `The stage is already ${LABELS[status]}.`);
     const comment = str(b.comment, 2000);
     if (!comment) throw new E(400, 'Add a short note on why it is moving.');
     const extra = { quote_amount: amount(b.quote_amount), lost_reason: status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null };
@@ -844,7 +847,7 @@
   // moves, wins, the funnel and money for the lead's salesperson.
   route('GET', /^\/reports$/, (q) => {
     const t = today();
-    const PATH = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded'];
+    const PATH = ['interested', 'quotation_sent', 'closing', 'converted', 'onboarded'];
     const WON = ['converted', 'onboarded'];
     let from = isDate(q.get('from')) ? q.get('from') : t.slice(0, 8) + '01';
     let to = isDate(q.get('to')) ? q.get('to') : t;

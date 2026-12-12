@@ -9,7 +9,8 @@
 
 const U = require('./util');
 
-const PATH = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded'];
+// The stages in order; every lead starts In follow-up ('interested', which took in the old 'visited').
+const PATH = ['interested', 'quotation_sent', 'closing', 'converted', 'onboarded'];
 const WON = ['converted', 'onboarded'];
 const MAX_DAYS = 366;
 
@@ -78,11 +79,11 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
     // Leads that moved into each stage in the range (each lead counted once per stage).
     for (const r of db
       .prepare(
-        `SELECT l.owner_id AS uid, i.status_after AS stage, COUNT(DISTINCT i.lead_id) AS n
+        `SELECT l.owner_id AS uid, ${U.stageSql('i.status_after')} AS stage, COUNT(DISTINCT i.lead_id) AS n
          FROM interactions i JOIN leads l ON l.id = i.lead_id
          WHERE i.date BETWEEN @from AND @to AND i.status_after IS NOT NULL AND i.status_from IS NOT NULL
-           AND i.status_after != i.status_from ${byOwner}
-         GROUP BY l.owner_id, i.status_after`
+           AND ${U.stageSql('i.status_after')} != ${U.stageSql('i.status_from')} ${byOwner}
+         GROUP BY 1, 2`
       )
       .all(p)) {
       if (r.stage in person(r.uid).moved) person(r.uid).moved[r.stage] = r.n;
@@ -156,7 +157,7 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       )
       .all(p)) {
       funnel.added++;
-      const furthest = Math.max(...[r.status, ...String(r.seen || '').split(',')].map((s) => PATH.indexOf(s)));
+      const furthest = Math.max(...[r.status, ...String(r.seen || '').split(',')].map((s) => PATH.indexOf(U.stageKey(s))));
       for (let k = 1; k <= furthest; k++) funnel.reached[PATH[k]]++;
       if (r.status === 'not_interested') funnel.not_interested++;
     }

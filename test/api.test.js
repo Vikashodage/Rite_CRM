@@ -311,7 +311,7 @@ test('admin sees everyone and can filter by salesperson', async () => {
   const raviRow = dash.data.team.find((t) => t.id === raviId);
   assert.equal(raviRow.visits_today, 1);
   assert.equal(raviRow.new_today, 2);
-  assert.equal(dash.data.pipeline.interested, 1);
+  assert.equal(dash.data.pipeline.interested, 3, 'every lead not moved on is In follow-up');
 });
 
 test("dashboard shows today's and tomorrow's follow-ups", async () => {
@@ -577,7 +577,8 @@ test('activity log: edits keep old and new values; stage moves, team changes and
   await admin.patch(`/users/${priyaId}`, { active: true });
   const lead = (await ravi.post('/leads', { business_name: 'Audit Mart', owner_mobile: '9822044444', area: 'Powai' })).data.lead;
   await ravi.patch(`/leads/${lead.id}`, { owner_mobile: '9822055555', area: 'Andheri', business_name: 'Audit Mart' });
-  await ravi.post(`/leads/${lead.id}/stage`, { status: 'interested', comment: 'Liked the demo' });
+  assert.match((await ravi.post(`/leads/${lead.id}/stage`, { status: 'visited', comment: 'x' })).data.error, /The stage is already In follow-up/, 'a new lead starts In follow-up; old phones may still say visited');
+  await ravi.post(`/leads/${lead.id}/stage`, { status: 'closing', comment: 'Liked the demo' });
   // The salesperson doesn't see the change log; the admin does, on the lead page.
   assert.equal((await ravi.get(`/leads/${lead.id}`)).data.changes, undefined);
   const changes = (await admin.get(`/leads/${lead.id}`)).data.changes;
@@ -587,7 +588,7 @@ test('activity log: edits keep old and new values; stage moves, team changes and
   assert.deepEqual(edit.details.area, ['Powai', 'Andheri']);
   assert.equal(edit.details.business_name, undefined, 'unchanged fields are left out');
   assert.equal(edit.user_name, 'Ravi Patil');
-  assert.ok(changes.some((c) => c.action === 'lead.stage' && c.summary === 'Moved Audit Mart from Visited to Interested'));
+  assert.ok(changes.some((c) => c.action === 'lead.stage' && c.summary === 'Moved Audit Mart from In follow-up to Closing'));
   assert.ok(changes.some((c) => c.action === 'lead.add' && c.summary === 'Added Audit Mart'));
   await admin.patch(`/leads/${lead.id}`, { owner_id: priyaId });
   const moved = (await admin.get(`/audit?lead=${lead.id}`)).data.entries[0];
@@ -679,10 +680,61 @@ test('upgrading a version-1 database keeps leads and visit history', () => {
   assert.equal(lead.stage_since, '2026-12-01', 'in Converted since the first visit that marked it');
   assert.equal(db2.prepare('SELECT COUNT(*) AS n FROM interactions WHERE lead_id = 7').get().n, 3);
   const renamed = db2.prepare('SELECT * FROM leads WHERE id = 8').get();
-  assert.equal(renamed.status, 'visited', '"new" is now "visited"');
-  assert.equal(db2.prepare('SELECT status_after FROM interactions WHERE lead_id = 8').get().status_after, 'visited');
+  assert.equal(renamed.status, 'interested', '"new" became "visited", now In follow-up');
+  assert.equal(db2.prepare('SELECT status_after FROM interactions WHERE lead_id = 8').get().status_after, 'visited', 'history stays as recorded');
   db2.prepare("UPDATE leads SET status = 'onboarded' WHERE id = 7").run();
   assert.throws(() => db2.prepare("UPDATE leads SET status = 'setup_done' WHERE id = 7").run(), /CHECK/);
+  db2.close();
+});
+
+test('merging Visited into In follow-up keeps when each lead started being followed up', () => {
+  const os = require('os');
+  const path = require('path');
+  const fs = require('fs');
+  const { openDb } = require('../src/db');
+  const Database = require('better-sqlite3');
+  const { MIGRATIONS } = require('../src/db');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rite-')), 'v11.db');
+  const old = new Database(file);
+  for (let v = 0; v < 11; v++) old.exec(MIGRATIONS[v]);
+  old.pragma('user_version = 11');
+  old.prepare("INSERT INTO users (id, name, username, password_hash, role, active, created_at) VALUES (1, 'A', 'a', 'x', 'sales', 1, 'now')").run();
+  const lead = old.prepare(`INSERT INTO leads (id, owner_id, business_name, status, stage_since, created_date, created_at, updated_at)
+    VALUES (?, 1, ?, ?, ?, ?, 'now', 'now')`);
+  const it = old.prepare(`INSERT INTO interactions (lead_id, user_id, kind, date, comment, status_from, status_after, created_at)
+    VALUES (?, 1, 'visit', ?, 'x', ?, ?, 'now')`);
+  // 1: Visited, then Interested. In follow-up since the first visit.
+  lead.run(1, 'Went interested', 'interested', '2026-11-10', '2026-11-01');
+  it.run(1, '2026-11-01', null, 'visited');
+  it.run(1, '2026-11-10', 'visited', 'interested');
+  // 2: still Visited. Unchanged date.
+  lead.run(2, 'Still visited', 'visited', '2026-11-05', '2026-11-05');
+  it.run(2, '2026-11-05', null, 'visited');
+  // 3: back to Interested from a quotation. That move started this run.
+  lead.run(3, 'Back from quote', 'interested', '2026-11-20', '2026-11-01');
+  it.run(3, '2026-11-01', null, 'visited');
+  it.run(3, '2026-11-05', 'visited', 'interested');
+  it.run(3, '2026-11-10', 'interested', 'quotation_sent');
+  it.run(3, '2026-11-20', 'quotation_sent', 'interested');
+  // 4: said no, came back as Visited, then Interested. Since it came back.
+  lead.run(4, 'Reopened', 'interested', '2026-11-18', '2026-11-01');
+  it.run(4, '2026-11-01', null, 'visited');
+  it.run(4, '2026-11-03', 'visited', 'not_interested');
+  it.run(4, '2026-11-15', 'not_interested', 'visited');
+  it.run(4, '2026-11-18', 'visited', 'interested');
+  // 5: a converted lead is left alone.
+  lead.run(5, 'Won', 'converted', '2026-11-12', '2026-11-01');
+  old.close();
+  const db2 = openDb(file);
+  const rows = db2.prepare('SELECT id, status, stage_since FROM leads ORDER BY id').all();
+  assert.deepEqual(rows.map((r) => [r.id, r.status, r.stage_since]), [
+    [1, 'interested', '2026-11-01'],
+    [2, 'interested', '2026-11-05'],
+    [3, 'interested', '2026-11-20'],
+    [4, 'interested', '2026-11-15'],
+    [5, 'converted', '2026-11-12'],
+  ]);
+  assert.equal(db2.prepare("SELECT COUNT(*) AS n FROM interactions WHERE status_after = 'visited'").get().n, 5, 'history stays as recorded');
   db2.close();
 });
 
@@ -1066,7 +1118,7 @@ test('reports: visits per day, the funnel, money in the pipeline, per person', a
     await ca.post(`/leads/${l2.id}/interactions`, visit({ status: 'quotation_sent', quote_amount: 80000 }));
     const l3 = (await ca.post('/leads', { business_name: 'Three', business_mobile: '9822000103', visit: visit() })).data.lead;
     await ca.post(`/leads/${l3.id}/interactions`, visit({ kind: 'call', status: 'not_interested', lost_reason: 'Price too high' }));
-    // Bilal: one lead, still visited.
+    // Bilal: one lead, still in follow-up.
     await cb.post('/leads', { business_name: 'Four', business_mobile: '9822000104', visit: visit() });
 
     const r = (await f.boss.get(`/reports?from=${yesterday}&to=${t}`)).data;
@@ -1078,7 +1130,7 @@ test('reports: visits per day, the funnel, money in the pipeline, per person', a
     assert.equal(r.totals.new_leads, 4);
     assert.deepEqual(r.funnel, {
       added: 4,
-      reached: { interested: 2, quotation_sent: 2, closing: 1, converted: 1, onboarded: 1 }, // "got at least this far"
+      reached: { quotation_sent: 2, closing: 1, converted: 1, onboarded: 1 }, // "got at least this far"
       not_interested: 1,
     });
     assert.equal(r.totals.won, 1);
@@ -1131,7 +1183,9 @@ test('import: reading dates, amounts, stages, phone cells, headers and CSV files
   assert.equal(I.amountOf('Rs. 60,000/-'), 60000);
   assert.equal(I.amountOf(2.5e6), 2500000);
   assert.ok(Number.isNaN(I.amountOf('call for price')));
-  assert.equal(I.stageOf(''), 'visited');
+  assert.equal(I.stageOf(''), 'interested');
+  assert.equal(I.stageOf('Visited'), 'interested', 'the old first stage is In follow-up now');
+  assert.equal(I.stageOf('In follow-up'), 'interested');
   assert.equal(I.stageOf('Not Intrested'), 'not_interested');
   assert.equal(I.stageOf('Quotation Sent'), 'quotation_sent');
   assert.equal(I.stageOf('WON'), 'converted');
@@ -1186,7 +1240,7 @@ test('import: an Excel sheet becomes leads; problems and duplicates are shown fi
     assert.deepEqual(byName, { Ravi: ravi.id, priya: priya.id, 'Ravi Patil': ravi.id, 'Unknown Guy': null });
     assert.deepEqual(Object.fromEntries(c.stage_values.map((x) => [x.value, x.stage])), {
       Interested: 'interested', Quotation: 'quotation_sent', Hot: 'interested', 'Not interested': 'not_interested',
-      visited: 'visited', Won: 'converted',
+      visited: 'interested', Won: 'converted',
     });
     assert.equal(c.rows[0].state, 'error'); // problems come first
     assert.ok(c.rows.find((x) => x.business_name === 'Gold Gym').problems.includes('No phone number'));
@@ -1645,7 +1699,7 @@ test('city list: fixed by the admin; salespeople and leads use only listed citie
   }
 });
 
-test('demo done or not; the pipeline groups on Home and the Leads tabs', async () => {
+test('demo done or not; the stage groups on the Leads tabs', async () => {
   const f = await freshServer();
   try {
     const { boss } = f;
@@ -1667,7 +1721,9 @@ test('demo done or not; the pipeline groups on Home and the Leads tabs', async (
     await add('E', '9000000105', { status: 'converted', quote_amount: 30000 });
     await add('F', '9000000106', { status: 'not_interested', lost_reason: 'Price' });
     const names = async (status) => (await boss.get(`/leads?status=${status}`)).data.leads.map((l) => l.business_name).sort();
-    assert.deepEqual(await names('follow_up'), ['C', 'D']);
+    assert.deepEqual(await names('interested'), ['C']);
+    assert.deepEqual(await names('visited'), ['C'], 'an old link to Visited shows In follow-up');
+    assert.deepEqual(await names('follow_up'), ['C'], 'old links to the In follow-up group');
     assert.deepEqual(await names('closing'), ['A']);
     assert.deepEqual(await names('won'), ['E']);
     assert.deepEqual(await names('dropped'), ['F']);

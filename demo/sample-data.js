@@ -20,7 +20,7 @@
       area: 'Powai', sub_area: 'Hiranandani Gardens', address: 'Shop 4, Glen Croft building',
       owner: ['Arjun Mehta', '9820011101'], manager: ['Sameer Khan', '9820011102'],
       visits: [
-        { ago: -6, kind: 'visit', met: 'manager', said: 'Manager likes the idea. Owner decides, comes in on weekdays after 6 pm.', status: 'visited' },
+        { ago: -6, kind: 'visit', met: 'manager', said: 'Manager likes the idea. Owner decides, comes in on weekdays after 6 pm.', status: 'interested' },
         { ago: -2, kind: 'visit', demo: 'done', met: 'owner', said: 'Owner saw the billing demo. Wants one price for all 3 outlets. Asked us to send it this evening.', status: 'interested',
           next: { in: 0, time: '18:30', type: 'call', note: 'Send quotation' } },
       ],
@@ -30,7 +30,7 @@
       area: 'Powai', sub_area: 'Chandivali Farm Road', business: '02228470011',
       manager: ['Rohan D’Souza', null],
       visits: [
-        { ago: -1, kind: 'visit', met: 'manager', said: 'Manager would not give his number. Owner comes on Saturdays only. Left a brochure.', status: 'visited',
+        { ago: -1, kind: 'visit', met: 'manager', said: 'Manager would not give his number. Owner comes on Saturdays only. Left a brochure.', status: 'interested',
           next: { in: 1, type: 'visit', note: 'Meet the owner' } },
       ],
     },
@@ -90,7 +90,7 @@
       by: 'ravi', name: 'Fresh Bake Cafe', type: 'Cafe', outlets: 1,
       area: 'Mulund', sub_area: 'Mulund West station road', manager: ['Anita Rao', '9820011109'],
       visits: [
-        { ago: 0, kind: 'visit', met: 'manager', said: 'Small cafe, price sensitive. Call next week after salary day.', status: 'visited',
+        { ago: 0, kind: 'visit', met: 'manager', said: 'Small cafe, price sensitive. Call next week after salary day.', status: 'interested',
           next: { in: 7, type: 'call' } },
       ],
     },
@@ -122,7 +122,7 @@
       by: 'priya', name: 'Peak Fitness Studio', type: 'Gym', outlets: 1,
       area: 'Baner', sub_area: 'Baner Road', manager: ['Sneha Kulkarni', '9833011112'],
       visits: [
-        { ago: -1, kind: 'visit', met: 'manager', said: 'Owner back from Goa tomorrow. Manager will set a meeting.', status: 'visited',
+        { ago: -1, kind: 'visit', met: 'manager', said: 'Owner back from Goa tomorrow. Manager will set a meeting.', status: 'interested',
           next: { in: 1, type: 'visit', note: 'Meet the owner' } },
       ],
     },
@@ -147,7 +147,7 @@
       by: 'priya', name: 'Bodhi Spa', type: 'Spa', outlets: 1,
       area: 'Koregaon Park', sub_area: 'North Main Road', business: '02026150099', staff: ['Reception', null],
       visits: [
-        { ago: -5, kind: 'call', met: 'staff', said: 'Reception asked us to call the manager on Monday.', status: 'visited',
+        { ago: -5, kind: 'call', met: 'staff', said: 'Reception asked us to call the manager on Monday.', status: 'interested',
           next: { in: -1, type: 'call' } },
       ],
     },

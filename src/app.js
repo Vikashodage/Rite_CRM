@@ -33,10 +33,10 @@ const { HttpError, str } = U;
 
 // Pipeline, in order. "Converted" means the deal is closed and setup is still to do;
 // "Onboarded" means it is set up and running.
-const STATUSES = ['visited', 'interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
+// 'interested' is shown as "In follow-up": it took in the old "Visited" stage too (see U.stageKey).
+const STATUSES = ['interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
 const STATUS_LABELS = {
-  visited: 'Visited',
-  interested: 'Interested',
+  interested: 'In follow-up',
   quotation_sent: 'Quotation sent',
   closing: 'Closing',
   converted: 'Converted',
@@ -45,10 +45,11 @@ const STATUS_LABELS = {
 };
 // Finished stages: nothing more to follow up.
 const DONE_STATUSES = ['onboarded', 'not_interested'];
-// The pipeline in plain groups, as Home and the Leads list show it. The 7 stages stay on each lead.
+// Stage names in old history, which is kept as it was recorded.
+const stageLabel = (s) => STATUS_LABELS[s] || { visited: 'Visited' }[s] || s;
+// Groups the Leads list can filter on, besides each stage. follow_up is kept for old links.
 const STAGE_GROUPS = {
-  follow_up: ['visited', 'interested', 'quotation_sent'],
-  closing: ['closing'],
+  follow_up: ['interested'],
   won: ['converted', 'onboarded'],
   dropped: ['not_interested'],
 };
@@ -350,7 +351,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       return n;
     });
     set('status', (v) => {
-      const s = v == null || v === '' ? 'visited' : String(v);
+      const s = v == null || v === '' ? 'interested' : U.stageKey(String(v));
       if (!STATUSES.includes(s)) throw new HttpError(400, 'Unknown status.');
       return s;
     });
@@ -455,8 +456,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (!comment) throw new HttpError(400, 'Write what they said.');
     let status_after = null;
     if (body.status) {
-      if (!STATUSES.includes(body.status)) throw new HttpError(400, 'Unknown status.');
-      status_after = body.status;
+      status_after = U.stageKey(body.status);
+      if (!STATUSES.includes(status_after)) throw new HttpError(400, 'Unknown status.');
     }
     const fu = parseFollowup(body, today);
     const lost_reason = status_after === 'not_interested' ? clean(str(body.lost_reason, 200)) : null;
@@ -914,9 +915,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       .all(...params)) {
       stageCounts[r.status] = r.n;
     }
-    if (STATUSES.includes(req.query.status)) {
+    const wanted = U.stageKey(req.query.status);
+    if (STATUSES.includes(wanted)) {
       where.push('l.status = ?');
-      params.push(req.query.status);
+      params.push(wanted);
     } else if (STAGE_GROUPS[req.query.status]) {
       const g = STAGE_GROUPS[req.query.status];
       where.push(`l.status IN (${g.map(() => '?').join(', ')})`);
@@ -1077,9 +1079,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
 
   function auditStage(req, lead, status) {
     if (!status || status === lead.status) return;
-    audit(req.user.id, 'lead.stage', `Moved ${lead.business_name} from ${STATUS_LABELS[lead.status]} to ${STATUS_LABELS[status]}`, {
+    audit(req.user.id, 'lead.stage', `Moved ${lead.business_name} from ${stageLabel(lead.status)} to ${stageLabel(status)}`, {
       lead: lead.id,
-      details: { stage: [STATUS_LABELS[lead.status], STATUS_LABELS[status]] },
+      details: { stage: [stageLabel(lead.status), stageLabel(status)] },
     });
   }
 
@@ -1102,9 +1104,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
     const body = req.body || {};
-    const status = body.status;
+    const status = U.stageKey(body.status);
     if (!STATUSES.includes(status)) throw new HttpError(400, 'Unknown status.');
-    if (status === lead.status) throw new HttpError(400, `It is already in ${STATUS_LABELS[status]}.`);
+    if (status === lead.status) throw new HttpError(400, `The stage is already ${STATUS_LABELS[status]}.`);
     const comment = str(body.comment, 2000);
     if (!comment) throw new HttpError(400, 'Add a short note on why it is moving.');
     const extra = {
@@ -1250,10 +1252,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const movesWeek = Object.fromEntries(STATUSES.map((st) => [st, 0]));
     for (const r of db
       .prepare(
-        `SELECT i.status_after AS status, COUNT(*) AS n FROM interactions i JOIN leads l ON l.id = i.lead_id
+        `SELECT ${U.stageSql('i.status_after')} AS status, COUNT(*) AS n FROM interactions i JOIN leads l ON l.id = i.lead_id
          WHERE ${scope.sql} AND i.date BETWEEN ? AND ? AND i.status_from IS NOT NULL
-           AND i.status_after IS NOT NULL AND i.status_after != i.status_from
-         GROUP BY i.status_after`
+           AND i.status_after IS NOT NULL AND ${U.stageSql('i.status_after')} != ${U.stageSql('i.status_from')}
+         GROUP BY 1`
       )
       .all(...scope.params, U.weekStart(today), today)) {
       movesWeek[r.status] = r.n;
@@ -1534,7 +1536,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
          WHERE ${scope.sql} ORDER BY l.created_at`
       )
       .all(...scope.params);
-    for (const r of rows) r.status = STATUS_LABELS[r.status] || r.status;
+    for (const r of rows) r.status = stageLabel(r.status);
     return rows;
   }
 
@@ -1612,7 +1614,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
           v.met_name,
           v.demo === 'done' ? 'Done' : v.demo === 'not_done' ? 'Not done' : null,
           v.comment,
-          STATUS_LABELS[v.status_after] || v.status_after,
+          stageLabel(v.status_after),
           v.next_followup_date,
           v.next_followup_type,
           v.by_name,

@@ -320,6 +320,23 @@ const MIGRATIONS = [
   `
   ALTER TABLE interactions ADD COLUMN demo TEXT;
   `,
+
+  // v12: "Visited" and "Interested" become one stage, In follow-up, kept as 'interested'.
+  // History stays as it was recorded. A lead that went Visited -> Interested has been in
+  // follow-up since its Visited run began: its latest move into Visited from another stage,
+  // or else its first visit.
+  `
+  UPDATE leads SET stage_since = COALESCE(
+      (SELECT MAX(i.date) FROM interactions i WHERE i.lead_id = leads.id AND i.status_after = 'visited'
+         AND i.status_from IS NOT NULL AND i.status_from NOT IN ('visited', 'interested')),
+      MIN(created_date, COALESCE((SELECT MIN(i.date) FROM interactions i WHERE i.lead_id = leads.id), created_date)))
+    WHERE status = 'interested'
+      AND (SELECT i.status_from FROM interactions i
+           WHERE i.lead_id = leads.id AND i.status_after = 'interested'
+             AND i.status_from IS NOT NULL AND i.status_from != 'interested'
+           ORDER BY i.date DESC, i.id DESC LIMIT 1) = 'visited';
+  UPDATE leads SET status = 'interested' WHERE status = 'visited';
+  `,
 ];
 
 function openDb(file) {
