@@ -664,6 +664,9 @@ select.input {
 .due-box .due-help { display: block; margin-top: 6px; font-size: .92rem; color: var(--text); }
 .due-box .due-links { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; }
 .overdue-note { margin: 0; padding: 0 16px 12px; color: var(--muted); font-size: .9rem; }
+.section-head.is-cold { color: var(--muted); }
+.cold-actions { grid-column: 2 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ledger-row.no-stamp .cold-actions { grid-column: 1 / -1; }
 .city-list { list-style: none; margin: 8px 0 14px; padding: 0; border-top: 1px solid var(--rule); }
 .city-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--rule); }
 

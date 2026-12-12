@@ -48,9 +48,9 @@ async function main() {
     @address, @owner_name, @owner_mobile, @manager_name, @manager_mobile, @staff_name, @staff_mobile, @business_mobile,
     @quote_amount, @lost_reason, @stage_since, @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @last_contact_date,
     @owner_id, @created_date, @now, @now)`);
-  const insInt = db.prepare(`INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after, status_from,
+  const insInt = db.prepare(`INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, demo, comment, status_after, status_from,
     next_followup_date, next_followup_time, next_followup_type, next_followup_note, quote_amount, lost_reason, created_at)
-    VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after, @status_from,
+    VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @demo, @comment, @status_after, @status_from,
     @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note, @quote_amount, @lost_reason, @now)`);
 
   const fu = (v) => ({
@@ -109,6 +109,7 @@ async function main() {
           date: U.addDays(t, v.ago),
           met_with: v.met,
           met_name: s[v.met] ? s[v.met][0] : null,
+          demo: v.demo || (v.kind === 'visit' ? 'not_done' : null),
           comment: v.said,
           status_after: v.status || null,
           status_from: from[i],

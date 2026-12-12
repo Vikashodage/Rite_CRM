@@ -36,7 +36,7 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
     const blank = () => ({
       visits: 0, calls: 0, days_active: 0, new_leads: 0,
       moved: Object.fromEntries([...PATH.slice(1), 'not_interested'].map((s) => [s, 0])),
-      won: 0, won_value: 0, open_quotes: 0, open_value: 0,
+      won: 0, won_value: 0, open_quotes: 0, open_value: 0, demos: 0, demo_won: 0,
     });
     const people = new Map();
     const person = (id) => {
@@ -99,6 +99,36 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       )
       .all(p)) {
       Object.assign(person(r.uid), { won: r.n, won_value: r.value });
+    }
+
+    // Demos given in the range, by who gave them, and how many of those leads are won now.
+    const wonListDemo = `('${WON.join("', '")}')`;
+    for (const r of db
+      .prepare(
+        `SELECT i.user_id AS uid, COUNT(*) AS n,
+           COUNT(DISTINCT CASE WHEN l.status IN ${wonListDemo} THEN i.lead_id END) AS won
+         FROM interactions i JOIN leads l ON l.id = i.lead_id
+         WHERE i.demo = 'done' AND i.date BETWEEN @from AND @to ${byDoer}
+         GROUP BY i.user_id`
+      )
+      .all(p)) {
+      Object.assign(person(r.uid), { demos: r.n, demo_won: r.won });
+    }
+    // Do demos win deals? Leads visited or called in the range whose visits say whether a demo
+    // was given: with a demo (by the end of the range) against without, and how many are won now.
+    const demoEffect = { with_demo: { leads: 0, won: 0 }, without_demo: { leads: 0, won: 0 } };
+    for (const r of db
+      .prepare(
+        `SELECT MAX(i.demo = 'done') AS demoed, l.status IN ${wonListDemo} AS won
+         FROM leads l JOIN interactions i ON i.lead_id = l.id
+         WHERE i.demo IS NOT NULL AND i.date <= @to ${byOwner}
+           AND l.id IN (SELECT lead_id FROM interactions WHERE date BETWEEN @from AND @to AND kind IN ('visit', 'call'))
+         GROUP BY l.id`
+      )
+      .all(p)) {
+      const g = r.demoed ? demoEffect.with_demo : demoEffect.without_demo;
+      g.leads++;
+      if (r.won) g.won++;
     }
 
     // Money still on the table today, whatever the range.
@@ -165,10 +195,12 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
         new_leads: sum('new_leads'),
         won: sum('won'),
         won_value: sum('won_value'),
+        demos: sum('demos'),
         moved: Object.fromEntries(Object.keys(blank().moved).map((s) => [s, rows.reduce((t, x) => t + x.moved[s], 0)])),
       },
       pipeline,
       funnel,
+      demo_effect: demoEffect,
       lost_reasons: lostReasons,
     };
   }
@@ -185,6 +217,8 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       ['Visits per day worked', (x) => (x.days_active ? (x.visits / x.days_active).toFixed(1) : '')],
       ['New leads', (x) => x.new_leads],
       ['Quotations sent', (x) => x.moved.quotation_sent],
+      ['Demos given', (x) => x.demos],
+      ['Leads won after their demo', (x) => x.demo_won],
       ['Won', (x) => x.won],
       ['Won value (Rs)', (x) => x.won_value],
       ['Not interested', (x) => x.moved.not_interested],

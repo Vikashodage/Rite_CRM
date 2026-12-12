@@ -176,6 +176,7 @@ test('salesperson creates a lead with a first visit and a follow-up', async () =
     owner_mobile: '+91 98220 11111',
     manager_mobile: '098220 22222',
     visit: {
+      demo: 'not_done',
       kind: 'visit',
       met_with: 'owner',
       met_name: 'Rakesh',
@@ -202,7 +203,7 @@ test('salesperson creates a lead with a first visit and a follow-up', async () =
     business_name: 'Gupta Traders',
     area: 'Baner',
     business_mobile: '022 2345 6789',
-    visit: { comment: 'Not now', next_followup_date: today, next_followup_type: 'visit' },
+    visit: { demo: 'not_done', comment: 'Not now', next_followup_date: today, next_followup_type: 'visit' },
   });
   assert.equal(p.status, 201);
   priyaLead = p.data.lead;
@@ -228,7 +229,7 @@ test('outlets and follow-up time are validated', async () => {
   assert.equal(bad.status, 400);
   const badTime = await ravi.post('/leads', {
     business_name: 'X', owner_mobile: '9000000102',
-    visit: { comment: 'x', next_followup_date: tomorrow, next_followup_time: '25:00' },
+    visit: { demo: 'not_done', comment: 'x', next_followup_date: tomorrow, next_followup_time: '25:00' },
   });
   assert.equal(badTime.status, 400);
 });
@@ -246,7 +247,7 @@ test("salespeople cannot see each other's leads", async () => {
   assert.equal((await ravi.get(`/leads/${priyaLead.id}`)).status, 404);
   // Edit / log / reschedule
   assert.equal((await priya.patch(`/leads/${raviLead.id}`, { business_name: 'hacked' })).status, 404);
-  assert.equal((await priya.post(`/leads/${raviLead.id}/interactions`, { comment: 'x' })).status, 404);
+  assert.equal((await priya.post(`/leads/${raviLead.id}/interactions`, { demo: 'not_done', comment: 'x' })).status, 404);
   assert.equal((await priya.post(`/leads/${raviLead.id}/followup`, { next_followup_date: tomorrow })).status, 404);
   // Lists
   const list = await priya.get('/leads');
@@ -338,7 +339,7 @@ test('logging a call updates the next follow-up and keeps history', async () => 
   const noPrice = await ravi.post(`/leads/${raviLead.id}/interactions`, call);
   assert.equal(noPrice.status, 400);
   assert.match(noPrice.data.error, /quotation amount/);
-  const r = await ravi.post(`/leads/${raviLead.id}/interactions`, { ...call, quote_amount: '45,000' });
+  const r = await ravi.post(`/leads/${raviLead.id}/interactions`, { demo: 'not_done', ...call, quote_amount: '45,000' });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   assert.equal(r.data.lead.quote_amount, 45000);
   assert.equal(r.data.interactions[0].quote_amount, 45000, 'the price is kept in history');
@@ -355,11 +356,12 @@ test('logging a call updates the next follow-up and keeps history', async () => 
 
 test('follow-up dates cannot be in the past; visits cannot be in the future', async () => {
   const past = await ravi.post(`/leads/${raviLead.id}/interactions`, {
+    demo: 'not_done',
     comment: 'x',
     next_followup_date: U.addDays(today, -1),
   });
   assert.equal(past.status, 400);
-  const future = await ravi.post(`/leads/${raviLead.id}/interactions`, { comment: 'x', date: tomorrow });
+  const future = await ravi.post(`/leads/${raviLead.id}/interactions`, { demo: 'not_done', comment: 'x', date: tomorrow });
   assert.equal(future.status, 400);
 });
 
@@ -407,7 +409,7 @@ test('quotation amounts add up in the pipeline; a reason is needed for not inter
   const mk = (name, mobile, visit) =>
     priya.post('/leads', {
       business_name: name, business_type: 'Cafe', area: 'Baner', sub_area: 'Baner Road', owner_mobile: mobile,
-      visit: { comment: 'Visited', met_with: 'owner', ...visit },
+      visit: { demo: 'not_done', comment: 'Visited', met_with: 'owner', ...visit },
     });
   const bad = await mk('Cafe A', '9811100001', { status: 'quotation_sent', next_followup_date: tomorrow });
   assert.equal(bad.status, 400);
@@ -424,10 +426,11 @@ test('quotation amounts add up in the pipeline; a reason is needed for not inter
   assert.equal(cleared.status, 400, 'a quoted lead keeps its amount');
 
   // Not interested needs a reason; the reason is kept and tallied.
-  const noReason = await priya.post(`/leads/${b.data.lead.id}/interactions`, { comment: 'Went with a cheaper vendor', status: 'not_interested' });
+  const noReason = await priya.post(`/leads/${b.data.lead.id}/interactions`, { demo: 'not_done', comment: 'Went with a cheaper vendor', status: 'not_interested' });
   assert.equal(noReason.status, 400);
   assert.match(noReason.data.error, /why/);
   const lost = await priya.post(`/leads/${b.data.lead.id}/interactions`, {
+    demo: 'not_done',
     comment: 'Went with a cheaper vendor', status: 'not_interested', lost_reason: 'Price too high',
   });
   assert.equal(lost.status, 201);
@@ -443,7 +446,7 @@ test('quotation amounts add up in the pipeline; a reason is needed for not inter
   assert.ok(meta.lost_reasons.includes('Price too high'));
 
   // Converting can update the price to the final deal amount.
-  const won = await priya.post(`/leads/${a.data.lead.id}/interactions`, { comment: 'Signed', status: 'converted', quote_amount: 55000 });
+  const won = await priya.post(`/leads/${a.data.lead.id}/interactions`, { demo: 'not_done', comment: 'Signed', status: 'converted', quote_amount: 55000 });
   assert.equal(won.status, 201);
   d = (await priya.get('/dashboard')).data;
   assert.equal(d.pipeline_value.quotation_sent, 0);
@@ -452,7 +455,7 @@ test('quotation amounts add up in the pipeline; a reason is needed for not inter
   assert.equal(byAmount[0].id, b.data.lead.id, 'biggest quotation first');
 
   // Reviving a lost lead clears the old reason.
-  const back = await priya.post(`/leads/${b.data.lead.id}/interactions`, { comment: 'Vendor let them down, wants to talk again', status: 'interested', next_followup_date: tomorrow });
+  const back = await priya.post(`/leads/${b.data.lead.id}/interactions`, { demo: 'not_done', comment: 'Vendor let them down, wants to talk again', status: 'interested', next_followup_date: tomorrow });
   assert.equal(back.data.lead.lost_reason, null);
   assert.equal((await priya.get('/dashboard')).data.lost_reasons.length, 0);
   // Edit form: marking not interested also needs a reason.
@@ -1053,7 +1056,7 @@ test('reports: visits per day, the funnel, money in the pipeline, per person', a
     await cb.pinLogin('9811100072', '693027');
     const t = U.today();
     const yesterday = U.addDays(t, -1);
-    const visit = (extra = {}) => ({ comment: 'Met them', date: t, ...extra });
+    const visit = (extra = {}) => ({ comment: 'Met them', date: t, demo: 'done', ...extra });
     // Asha: three leads. One goes all the way to Onboarded, one to Quotation sent, one says no.
     const l1 = (await ca.post('/leads', { business_name: 'One', business_mobile: '9822000101', visit: visit({ status: 'interested', date: yesterday }) })).data.lead;
     await ca.post(`/leads/${l1.id}/interactions`, visit({ kind: 'call', status: 'quotation_sent', quote_amount: 50000 }));
@@ -1101,7 +1104,7 @@ test('reports: visits per day, the funnel, money in the pipeline, per person', a
     assert.equal(fixed.from, U.monthStart(t));
     const csv = await f.boss.get(`/reports/people.csv?from=${yesterday}&to=${t}`);
     assert.match(csv.data, /Salesperson,Visits,Calls/);
-    assert.match(csv.data, /Asha Rao,4,2,2,2\.0,3,2,1,50000,1,1,80000/);
+    assert.match(csv.data, /Asha Rao,4,2,2,2\.0,3,2,6,1,1,50000,1,1,80000/);
   } finally {
     f.close();
   }
@@ -1238,7 +1241,7 @@ test('import: an Excel sheet becomes leads; problems and duplicates are shown fi
     // Undo keeps leads someone has already worked on.
     const p = client(f.at);
     await p.pinLogin('9811100082', '693027');
-    assert.equal((await p.post(`/leads/${lodge.id}/interactions`, { comment: 'Setup on Monday' })).status, 201);
+    assert.equal((await p.post(`/leads/${lodge.id}/interactions`, { demo: 'not_done', comment: 'Setup on Monday' })).status, 201);
     const imports = (await f.boss.get('/imports')).data.imports;
     assert.equal(imports[0].added, 3);
     const undo = await f.boss.post(`/imports/${imports[0].id}/undo`, {});
@@ -1265,7 +1268,7 @@ test('offline saves: sending the same save twice adds it once; the day it was sa
     const t = U.today();
     const yesterday = U.addDays(t, -1);
     const key = 'k-' + Math.random().toString(36).slice(2, 12);
-    const body = { business_name: 'Offline Cafe', business_mobile: '9822000301', visit: { comment: 'Met in the basement', next_followup_date: yesterday } };
+    const body = { business_name: 'Offline Cafe', business_mobile: '9822000301', visit: { demo: 'not_done', comment: 'Met in the basement', next_followup_date: yesterday } };
     const headers = { 'Idempotency-Key': key, 'X-Saved-On': yesterday };
     const a = await c.post('/leads', body, { headers });
     assert.equal(a.status, 201, JSON.stringify(a.data));
@@ -1282,8 +1285,8 @@ test('offline saves: sending the same save twice adds it once; the day it was sa
     assert.equal(lead.lead.next_followup_date, yesterday);
     // A visit logged offline on the same lead, sent twice.
     const vkey = 'v-' + Math.random().toString(36).slice(2, 12);
-    const v1 = await c.post(`/leads/${a.data.lead.id}/interactions`, { kind: 'call', comment: 'Called back' }, { headers: { 'Idempotency-Key': vkey, 'X-Saved-On': yesterday } });
-    const v2 = await c.post(`/leads/${a.data.lead.id}/interactions`, { kind: 'call', comment: 'Called back' }, { headers: { 'Idempotency-Key': vkey, 'X-Saved-On': yesterday } });
+    const v1 = await c.post(`/leads/${a.data.lead.id}/interactions`, { demo: 'not_done', kind: 'call', comment: 'Called back' }, { headers: { 'Idempotency-Key': vkey, 'X-Saved-On': yesterday } });
+    const v2 = await c.post(`/leads/${a.data.lead.id}/interactions`, { demo: 'not_done', kind: 'call', comment: 'Called back' }, { headers: { 'Idempotency-Key': vkey, 'X-Saved-On': yesterday } });
     assert.equal(v1.status, 201);
     assert.equal(v2.status, 201);
     assert.equal(v2.data.interactions.length, 2);
@@ -1297,7 +1300,7 @@ test('offline saves: sending the same save twice adds it once; the day it was sa
     await other.login('boss', 'boss-password-1');
     assert.equal((await other.post('/leads', { ...body, business_name: 'Boss copy', business_mobile: '9822000303' }, { headers })).data.lead.business_name, 'Boss copy');
     // "Saved on" more than 7 days ago, or in the future, is ignored.
-    const old = await c.post('/leads', { business_name: 'Old', business_mobile: '9822000304', visit: { comment: 'x', next_followup_date: yesterday } }, { headers: { 'X-Saved-On': U.addDays(t, -9) } });
+    const old = await c.post('/leads', { business_name: 'Old', business_mobile: '9822000304', visit: { demo: 'not_done', comment: 'x', next_followup_date: yesterday } }, { headers: { 'X-Saved-On': U.addDays(t, -9) } });
     assert.equal(old.status, 400);
     assert.match(old.data.error, /in the past/);
     assert.equal((await c.post('/leads', { business_name: 'Odd key', business_mobile: '9822000305' }, { headers: { 'Idempotency-Key': 'bad key!' } })).status, 400);
@@ -1382,7 +1385,7 @@ test('reminders: 9 am summary and 15 minutes before a timed follow-up, each sent
     const lead = async (who, name, phone, fu) => {
       const r = await who.post('/leads', {
         business_name: name, business_type: 'Cafe', area: 'Powai', sub_area: 'Main road', owner_mobile: phone,
-        visit: { kind: 'visit', met_with: 'owner', comment: 'Met', status: 'interested', next_followup_date: tomorrow, next_followup_type: 'call', ...fu },
+        visit: { demo: 'not_done', kind: 'visit', met_with: 'owner', comment: 'Met', status: 'interested', next_followup_date: tomorrow, next_followup_type: 'call', ...fu },
       });
       assert.equal(r.status, 201, JSON.stringify(r.data));
       return r.data.lead;
@@ -1545,7 +1548,7 @@ test('typing in old records: back-dated new lead, older visits go into history o
     // The admin enters a lead visited 40 days ago, for Ravi.
     const add = await boss.post('/leads', {
       business_name: 'Old Bakery', owner_mobile: '9000000011', city: 'Mumbai', owner_id: raviId,
-      visit: { kind: 'visit', date: d(40), comment: 'First visit', status: 'interested', next_followup_date: tomorrow },
+      visit: { demo: 'not_done', kind: 'visit', date: d(40), comment: 'First visit', status: 'interested', next_followup_date: tomorrow },
     });
     assert.equal(add.status, 201, JSON.stringify(add.data));
     const lead = add.data.lead;
@@ -1553,12 +1556,14 @@ test('typing in old records: back-dated new lead, older visits go into history o
     assert.equal(lead.salesperson, 'Ravi Patil');
     // A later visit moves things on as usual.
     let r = await boss.post(`/leads/${lead.id}/interactions`, {
+      demo: 'not_done',
       kind: 'call', date: d(10), comment: 'Sent price list', status: 'quotation_sent', quote_amount: 25000, next_followup_date: U.addDays(today, 3),
     });
     assert.equal(r.status, 201, JSON.stringify(r.data));
     assert.deepEqual([r.data.lead.status, r.data.lead.stage_since, r.data.lead.next_followup_date], ['quotation_sent', d(10), U.addDays(today, 3)]);
     // A visit in between, typed in afterwards: kept in the history, changes nothing else.
     r = await boss.post(`/leads/${lead.id}/interactions`, {
+      demo: 'not_done',
       kind: 'visit', date: d(25), comment: 'Met the manager', status: 'not_interested', lost_reason: 'Price', next_followup_date: tomorrow,
     });
     assert.equal(r.status, 201, JSON.stringify(r.data));
@@ -1572,17 +1577,17 @@ test('typing in old records: back-dated new lead, older visits go into history o
     assert.equal(r.data.interactions.length, 3);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'lead.stage'").get().n, 1, 'no stage move logged');
     // Same day as the last visit still counts as the latest.
-    r = await boss.post(`/leads/${lead.id}/interactions`, { kind: 'visit', date: d(10), comment: 'Second visit that day', status: 'closing' });
+    r = await boss.post(`/leads/${lead.id}/interactions`, { demo: 'not_done', kind: 'visit', date: d(10), comment: 'Second visit that day', status: 'closing' });
     assert.equal(r.data.lead.status, 'closing', JSON.stringify(r.data));
 
     // A mistyped year is caught.
-    const old = await boss.post(`/leads/${lead.id}/interactions`, { kind: 'visit', date: '2019-05-01', comment: 'x' });
+    const old = await boss.post(`/leads/${lead.id}/interactions`, { demo: 'not_done', kind: 'visit', date: '2019-05-01', comment: 'x' });
     assert.match(old.data.error, /more than 3 years ago/);
     // A salesperson's new lead is always dated the day it is saved.
     const ravi = client(at);
     await ravi.pinLogin('9876543210', '482913');
     const own = await ravi.post('/leads', {
-      business_name: 'Ravi Shop', owner_mobile: '9000000022', visit: { kind: 'visit', date: d(5), comment: 'Visited' },
+      business_name: 'Ravi Shop', owner_mobile: '9000000022', visit: { demo: 'not_done', kind: 'visit', date: d(5), comment: 'Visited' },
     });
     assert.equal(own.status, 201, JSON.stringify(own.data));
     assert.deepEqual([own.data.lead.created_date, own.data.lead.last_contact_date], [today, d(5)]);
@@ -1641,15 +1646,19 @@ test('demo done or not; the pipeline groups on Home and the Leads tabs', async (
   const f = await freshServer();
   try {
     const { boss } = f;
-    const add = (name, mobile, visit) => boss.post('/leads', { business_name: name, owner_mobile: mobile, city: 'Pune', visit: { kind: 'visit', comment: 'Visited', ...visit } });
+    const add = (name, mobile, visit) => boss.post('/leads', { business_name: name, owner_mobile: mobile, city: 'Pune', visit: { demo: 'not_done', kind: 'visit', comment: 'Visited', ...visit } });
     let r = await add('A', '9000000101', { demo: 'done', status: 'interested' });
     assert.equal(r.status, 201, JSON.stringify(r.data));
     const a = r.data.lead;
     assert.equal((await boss.get(`/leads/${a.id}`)).data.interactions[0].demo, 'done');
     assert.match((await add('B', '9000000102', { demo: 'maybe' })).data.error, /Demo is either done or not done/);
-    r = await boss.post(`/leads/${a.id}/interactions`, { kind: 'call', comment: 'Called back', demo: 'not_done', status: 'closing' });
+    // A visit must say; a call may skip it.
+    assert.match((await add('B', '9000000102', { demo: '' })).data.error, /Choose Demo done or Demo not done/);
+    assert.match((await boss.post(`/leads/${a.id}/interactions`, { comment: 'Dropped in' })).data.error, /Choose Demo done or Demo not done/);
+    assert.equal((await boss.post(`/leads/${a.id}/interactions`, { kind: 'call', comment: 'Rang them' })).status, 201);
+    r = await boss.post(`/leads/${a.id}/interactions`, { demo: 'not_done', kind: 'call', comment: 'Called back', demo: 'not_done', status: 'closing' });
     assert.equal(r.status, 201, JSON.stringify(r.data));
-    assert.deepEqual(r.data.interactions.map((i) => i.demo), ['not_done', 'done']);
+    assert.deepEqual(r.data.interactions.map((i) => i.demo), ['not_done', null, 'done']);
     await add('C', '9000000103', {});
     await add('D', '9000000104', { status: 'quotation_sent', quote_amount: 12000 });
     await add('E', '9000000105', { status: 'converted', quote_amount: 30000 });
@@ -1670,6 +1679,67 @@ test('demo done or not; the pipeline groups on Home and the Leads tabs', async (
     assert.match(sheet2, />Done</);
     assert.match(sheet2, />Not done</);
     assert.ok(readSheet(x, 'x.xlsx').length > 1);
+    // Reports: demos given, and how leads with a demo do against leads without.
+    const rep = (await boss.get('/reports')).data;
+    assert.equal(rep.totals.demos, 1);
+    assert.deepEqual(rep.demo_effect, { with_demo: { leads: 1, won: 0 }, without_demo: { leads: 4, won: 1 } });
+    const me = rep.people.find((x) => x.name === 'Admin' || x.role === 'admin');
+    assert.deepEqual([me.demos, me.demo_won], [1, 0]);
+    // A demo on a lead that is later won counts as won after the demo.
+    await boss.post(`/leads/${a.id}/interactions`, { kind: 'visit', demo: 'done', comment: 'Signed', status: 'converted', quote_amount: 40000 });
+    const rep2 = (await boss.get('/reports')).data;
+    assert.deepEqual(rep2.demo_effect.with_demo, { leads: 1, won: 1 });
+    assert.equal(rep2.people.find((x) => x.role === 'admin').demo_won, 1);
+    assert.match((await boss.get('/reports/people.csv')).data, /Demos given,Leads won after their demo/);
+  } finally {
+    f.close();
+  }
+});
+
+test('Home: leads gone cold and open leads with no next step; marking one dropped', async () => {
+  const f = await freshServer();
+  try {
+    const { boss, db } = f;
+    const d = (n) => U.addDays(today, -n);
+    const add = async (name, mobile, visit) => {
+      const r = await boss.post('/leads', { business_name: name, owner_mobile: mobile, city: 'Pune',
+        visit: { kind: 'visit', demo: 'not_done', comment: 'Visited', status: 'interested', next_followup_date: tomorrow, ...visit } });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      return r.data.lead.id;
+    };
+    const due = (id, date) => db.prepare('UPDATE leads SET next_followup_date = ? WHERE id = ?').run(date, id);
+    const a = await add('Cold Cafe', '9000000201', {});
+    const b = await add('Late Lodge', '9000000202', {});
+    const c = await add('Signed Salon', '9000000203', { status: 'converted', quote_amount: 30000 });
+    const dd = await add('Drifting Diner', '9000000204', { next_followup_date: null });
+    await add('Gone Gym', '9000000205', { status: 'not_interested', lost_reason: 'Too small', next_followup_date: null });
+    await add('Done Spa', '9000000206', { status: 'onboarded', quote_amount: 20000, next_followup_date: null });
+    due(a, d(35));
+    due(b, d(5));
+    due(c, d(40)); // signed: still overdue, never "cold"
+    let h = (await boss.get('/dashboard')).data;
+    assert.deepEqual(h.cold.map((l) => l.business_name), ['Cold Cafe']);
+    assert.deepEqual(h.overdue.map((l) => l.business_name), ['Signed Salon', 'Late Lodge']);
+    assert.equal(h.cold_days, 30);
+    assert.equal(h.no_next_count, 1);
+    assert.deepEqual(h.no_next.map((l) => l.business_name), ['Drifting Diner']);
+    // Exactly 30 days is not cold yet.
+    due(a, d(30));
+    assert.equal((await boss.get('/dashboard')).data.cold.length, 0);
+    due(a, d(31));
+    // Setting a date for a lead with none says "set", not "moved".
+    let r = await boss.post(`/leads/${dd}/followup`, { next_followup_date: tomorrow, next_followup_type: 'call' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.match(r.data.interactions[0].comment, /^Follow-up set for /);
+    assert.equal((await boss.get('/dashboard')).data.no_next_count, 0);
+    // Mark dropped: Not interested, reason "No response", follow-up cleared.
+    assert.ok((await boss.get('/meta')).data.lost_reasons.includes('No response'));
+    r = await boss.post(`/leads/${a}/stage`, { status: 'not_interested', lost_reason: 'No response', comment: 'No response for 31 days.' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.deepEqual([r.data.lead.status, r.data.lead.lost_reason, r.data.lead.next_followup_date], ['not_interested', 'No response', null]);
+    h = (await boss.get('/dashboard')).data;
+    assert.equal(h.cold.length, 0);
+    assert.equal(h.no_next_count, 0, 'a dropped lead needs no next step');
   } finally {
     f.close();
   }

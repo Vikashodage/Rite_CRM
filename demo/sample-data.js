@@ -21,7 +21,7 @@
       owner: ['Arjun Mehta', '9820011101'], manager: ['Sameer Khan', '9820011102'],
       visits: [
         { ago: -6, kind: 'visit', met: 'manager', said: 'Manager likes the idea. Owner decides, comes in on weekdays after 6 pm.', status: 'visited' },
-        { ago: -2, kind: 'visit', met: 'owner', said: 'Owner saw the billing demo. Wants one price for all 3 outlets. Asked us to send it this evening.', status: 'interested',
+        { ago: -2, kind: 'visit', demo: 'done', met: 'owner', said: 'Owner saw the billing demo. Wants one price for all 3 outlets. Asked us to send it this evening.', status: 'interested',
           next: { in: 0, time: '18:30', type: 'call', note: 'Send quotation' } },
       ],
     },
@@ -38,7 +38,7 @@
       by: 'ravi', name: 'Lakeview Residency', type: 'Hotel', outlets: 1,
       area: 'Powai', sub_area: 'Saki Vihar Road', owner: ['Vikram Shetty', '9820011103'],
       visits: [
-        { ago: -21, kind: 'visit', met: 'owner', said: 'Running 40 rooms on Excel. Interested in front desk and billing together.', status: 'interested' },
+        { ago: -21, kind: 'visit', demo: 'done', met: 'owner', said: 'Running 40 rooms on Excel. Interested in front desk and billing together.', status: 'interested' },
         { ago: -17, kind: 'call', met: 'owner', said: 'Sent the quotation on WhatsApp. He will discuss with his partner.', status: 'quotation_sent', amount: 85000 },
         { ago: -3, kind: 'call', met: 'owner', said: 'Partner still abroad. Asked us to call again on Monday.',
           next: { in: 3, type: 'call', note: 'Close the deal' } },
@@ -56,8 +56,8 @@
       by: 'ravi', name: 'Glow Salon', type: 'Salon', outlets: 4,
       area: 'Thane', sub_area: 'Naupada', owner: ['Neha Kapoor', '9820011106'],
       visits: [
-        { ago: -12, kind: 'visit', met: 'owner', said: 'Wants appointment booking and staff commission report.', status: 'interested' },
-        { ago: -9, kind: 'visit', met: 'owner', said: 'Signed for all 4 outlets. Start setup at the Naupada branch first.', status: 'converted', amount: 160000,
+        { ago: -12, kind: 'visit', demo: 'done', met: 'owner', said: 'Wants appointment booking and staff commission report.', status: 'interested' },
+        { ago: -9, kind: 'visit', demo: 'done', met: 'owner', said: 'Signed for all 4 outlets. Start setup at the Naupada branch first.', status: 'converted', amount: 160000,
           next: { in: 1, time: '11:00', type: 'visit', note: 'Setup' } },
       ],
     },
@@ -72,9 +72,9 @@
       by: 'ravi', name: 'Royal Biryani House', type: 'Restaurant', outlets: 6,
       area: 'Thane', sub_area: 'Majiwada', owner: ['Imran Shaikh', '9820011107'],
       visits: [
-        { ago: -10, kind: 'visit', met: 'owner', said: 'Big chain, 6 outlets. Unhappy with current software support.', status: 'interested' },
+        { ago: -10, kind: 'visit', demo: 'done', met: 'owner', said: 'Big chain, 6 outlets. Unhappy with current software support.', status: 'interested' },
         { ago: -7, kind: 'call', met: 'owner', said: 'Quotation sent for 6 outlets with a central kitchen.', status: 'quotation_sent', amount: 340000 },
-        { ago: -2, kind: 'visit', met: 'owner', said: 'Agreed on the plan. Wants 10% off for 6 outlets. Final word after he talks to his brother.', status: 'closing', amount: 306000,
+        { ago: -2, kind: 'visit', demo: 'done', met: 'owner', said: 'Agreed on the plan. Wants 10% off for 6 outlets. Final word after he talks to his brother.', status: 'closing', amount: 306000,
           next: { in: -1, type: 'call', note: 'Close the deal' } },
       ],
     },
@@ -98,7 +98,7 @@
       by: 'ravi', name: 'Zen Spa', type: 'Spa', outlets: 1,
       area: 'Mulund', sub_area: 'Panch Rasta', owner: ['Meera Iyer', '9820011110'],
       visits: [
-        { ago: -20, kind: 'visit', met: 'owner', said: 'Signed up.', status: 'converted', amount: 38000 },
+        { ago: -20, kind: 'visit', demo: 'done', met: 'owner', said: 'Signed up.', status: 'converted', amount: 38000 },
         { ago: -14, kind: 'visit', met: 'owner', said: 'Setup done, staff trained.', status: 'onboarded' },
       ],
     },
@@ -106,7 +106,7 @@
       by: 'ravi', name: 'Mulund Darbar', type: 'Restaurant', outlets: 1,
       area: 'Mulund', sub_area: 'Nahur Road', owner: ['Suresh Gupta', '9820011111'],
       visits: [
-        { ago: -11, kind: 'visit', met: 'owner', said: 'Liked it but our price is double what he pays now.', status: 'not_interested', reason: 'Price too high' },
+        { ago: -11, kind: 'visit', demo: 'done', met: 'owner', said: 'Liked it but our price is double what he pays now.', status: 'not_interested', reason: 'Price too high' },
       ],
     },
     // ---- Priya, Pune ----
@@ -130,7 +130,7 @@
       by: 'priya', name: 'Green Bean Cafe', type: 'Cafe', outlets: 5,
       area: 'Koregaon Park', sub_area: 'Lane 6', owner: ['Farhan Khan', '9833011113'],
       visits: [
-        { ago: -9, kind: 'visit', met: 'owner', said: 'Quotation shared for 5 outlets. Comparing with one more vendor.', status: 'quotation_sent', amount: 210000 },
+        { ago: -9, kind: 'visit', demo: 'done', met: 'owner', said: 'Quotation shared for 5 outlets. Comparing with one more vendor.', status: 'quotation_sent', amount: 210000 },
         { ago: -1, kind: 'call', met: 'owner', said: 'Down to us and one other vendor. Wants one month of free support to sign.', status: 'closing',
           next: { in: 3, type: 'visit', note: 'Close the deal' } },
       ],
@@ -139,7 +139,7 @@
       by: 'priya', name: 'Hotel Shivneri Inn', type: 'Hotel', outlets: 1,
       area: 'Kothrud', sub_area: 'Paud Road', owner: ['Sunil Jadhav', '9833011114'],
       visits: [
-        { ago: -8, kind: 'visit', met: 'owner', said: 'Paid the advance. Setup on the weekend.', status: 'converted', amount: 45000,
+        { ago: -8, kind: 'visit', demo: 'done', met: 'owner', said: 'Paid the advance. Setup on the weekend.', status: 'converted', amount: 45000,
           next: { in: 2, type: 'visit', note: 'Setup' } },
       ],
     },
@@ -155,7 +155,7 @@
       by: 'priya', name: 'Style Studio', type: 'Salon', outlets: 2,
       area: 'Baner', sub_area: 'Balewadi High Street', owner: ['Kavya Nair', '9833011115'],
       visits: [
-        { ago: 0, kind: 'visit', met: 'owner', said: 'Liked the demo video. Call tomorrow after lunch.', status: 'interested',
+        { ago: 0, kind: 'visit', demo: 'done', met: 'owner', said: 'Liked the demo video. Call tomorrow after lunch.', status: 'interested',
           next: { in: 1, time: '14:00', type: 'call', note: 'Give demo' } },
       ],
     },
@@ -164,6 +164,23 @@
       area: 'Kothrud', sub_area: 'DP Road', manager: ['Nikhil Pawar', '9833011116'],
       visits: [
         { ago: -6, kind: 'visit', met: 'manager', said: 'Signed a 2-year contract with another company last month.', status: 'not_interested', reason: 'Using another provider' },
+      ],
+    },
+    {
+      // Gone cold: the call was due five weeks ago and nobody followed up.
+      by: 'priya', name: 'Annapurna Bhojanalay', type: 'Restaurant', outlets: 1,
+      area: 'Kothrud', sub_area: 'Karve Road', owner: ['Sunil Jagtap', '9833011121'],
+      visits: [
+        { ago: -48, kind: 'visit', demo: 'done', met: 'owner', said: 'Saw the demo. Will decide after the festival season.', status: 'interested',
+          next: { in: -35, type: 'call', note: 'Revisit' } },
+      ],
+    },
+    {
+      // No next step: interested, but no follow-up date was set.
+      by: 'priya', name: 'Chai Katta', type: 'Cafe', outlets: 2,
+      area: 'Baner', sub_area: 'Baner Road', owner: ['Rahul Shinde', '9833011122'],
+      visits: [
+        { ago: -12, kind: 'visit', met: 'owner', said: 'Interested, but wants to see menu printing first.', status: 'interested' },
       ],
     },
   ],

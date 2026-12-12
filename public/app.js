@@ -583,14 +583,14 @@
   }
 
   // A lead row in any list.
-  function leadRow(l, { showStamp = true, update = false } = {}) {
+  function leadRow(l, { showStamp = true, update = false, reschedule = false, drop = false } = {}) {
     const pc = primaryContact(l);
     const sub = l.next_followup_note || l.last_comment || '';
     const price = l.quote_amount && PRICED.includes(l.status) ? rupeesShort(l.quote_amount) : null;
     const meta = [place(l), outletsText(l), isAdmin() ? l.salesperson : null].filter(Boolean).join(' – ');
     return html`<li class="ledger-row ${showStamp ? dueClass(l.next_followup_date) : 'no-stamp'}">
       ${showStamp ? stamp(l.next_followup_date, l.next_followup_type, false, l.next_followup_time) : ''}
-      <a class="ledger-main" href="${update ? `#/leads/${l.id}/log?kind=${l.next_followup_type === 'call' ? 'call' : 'visit'}` : `#/leads/${l.id}`}">
+      <a class="ledger-main" href="${update ? `#/leads/${l.id}/log?kind=${l.next_followup_type === 'call' ? 'call' : 'visit'}` : reschedule ? `#/leads/${l.id}?reschedule=1` : `#/leads/${l.id}`}">
         <span class="ledger-title">${l.business_name}</span>
         ${sub ? html`<span class="ledger-sub">${sub}</span>` : ''}
         <span class="ledger-tags">${badge(l)}${price ? html`<span class="price">${price}</span>` : ''}</span>
@@ -600,6 +600,10 @@
         ${pc && !isLandline(pc.phone) ? html`<a class="call-btn wa" href="${waHref(pc.phone)}" target="_blank" rel="noopener" aria-label="WhatsApp ${pc.name}">${I.chat()}</a>` : ''}
         ${pc ? html`<a class="call-btn" href="${telHref(pc.phone)}" aria-label="Call ${pc.name}">${I.phone()}</a>` : ''}
       </span>
+      ${drop && l.next_followup_date ? html`<div class="cold-actions">
+        <span class="small muted">Follow-up due ${plural(daysBetween(l.next_followup_date, today()), 'day')} ago</span>
+        <button class="btn small secondary" type="button" data-drop="${l.id}">Mark dropped</button>
+      </div>` : ''}
     </li>`;
   }
 
@@ -877,6 +881,16 @@
       next_followup_note: d.next_followup_note || null,
     };
   }
+  // A visit must say whether a demo was given; a call may skip it. The star follows the choice.
+  function bindDemoReq(form) {
+    const mark = qs('[data-demo-req]', form);
+    if (!mark || !form.elements.kind) return;
+    const sync = () => { mark.hidden = form.elements.kind.value !== 'visit'; };
+    qsa('input[name="kind"]', form).forEach((r) => r.addEventListener('change', sync));
+    sync();
+  }
+  const demoMissing = (d) => d.kind === 'visit' && !d.demo;
+
   /** Returns what's missing in the follow-up section, or null. */
   function followupProblem(d, status) {
     if (d.fu_quick === 'none' || DONE.includes(status)) return null;
@@ -960,7 +974,10 @@
     const d = await api('GET', '/dashboard?' + ownerQuery());
     if (token !== state.navToken) return;
     if (!ownerFilter()) setBadge(d.overdue.length + d.due_today.length);
-    if (!d.__savedAt) keepForOffline([...d.overdue, ...d.due_today, ...d.due_tomorrow]);
+    if (!d.__savedAt) keepForOffline([...d.overdue, ...(d.cold || []), ...d.due_today, ...d.due_tomorrow]);
+    const cold = d.cold || [];
+    const noNext = d.no_next || [];
+    const noNextN = d.no_next_count || 0;
 
     const who = (() => {
       if (!isAdmin()) return 'you';
@@ -1018,6 +1035,13 @@
         <h2 class="section-head"><span>Tomorrow, ${fmtShort(d.tomorrow)}</span><span class="count">${nTom}</span></h2>
         ${nTom ? ledger(d.due_tomorrow) : html`<p class="empty">Nothing planned for tomorrow yet.</p>`}
         ${later}
+        ${cold.length ? html`<h2 class="section-head is-cold"><span>Gone cold</span><span class="count">${cold.length}</span></h2>
+          <p class="pad small muted overdue-note">The follow-up was due more than ${d.cold_days || 30} days ago. Try once more, or mark it dropped so the lists show only live leads.</p>
+          ${ledger(cold, { update: true, drop: true })}` : ''}
+        ${noNextN ? html`<h2 class="section-head"><span>No next step</span><span class="count">${noNextN}</span></h2>
+          <p class="pad small muted overdue-note">Open leads with no follow-up date, so nobody gets reminded. Tap one to set the next follow-up.</p>
+          ${ledger(noNext, { showStamp: false, reschedule: true })}
+          ${noNextN > noNext.length ? html`<p class="pad small"><a href="#/leads?status=open&due=none">See all ${noNextN}</a></p>` : ''}` : ''}
         <h2 class="section-head"><span>Pipeline</span><a href="#/leads">All leads</a></h2>
         <p class="pad small muted">${movesLine(d.moves_week)}</p>
         <ul class="pipe groups">
@@ -1036,6 +1060,25 @@
     on('[data-owner]', 'click', (e) => {
       localStorage.setItem('rite.owner', e.currentTarget.dataset.owner);
       viewDashboard();
+    });
+    on('[data-drop]', 'click', async (e) => {
+      const btn = e.currentTarget;
+      const l = cold.find((x) => String(x.id) === btn.dataset.drop);
+      if (!l) return;
+      const days = daysBetween(l.next_followup_date, today());
+      if (!confirm(`Mark ${l.business_name} as dropped (Not interested: No response)? You can move it back from the lead page.`)) return;
+      btn.disabled = true;
+      const comment = `No response. The follow-up was due ${fmtLong(l.next_followup_date)}, ${plural(days, 'day')} ago.`;
+      try {
+        const r = await api('POST', `/leads/${l.id}/stage`, { status: 'not_interested', lost_reason: 'No response', comment }, {
+          queue: { label: 'Move to Not interested', detail: comment, lead_id: l.id, lead_name: l.business_name },
+        });
+        toast(r.queued ? 'Saved on this phone. It will be sent when you have signal.' : `${l.business_name} marked dropped`);
+        viewDashboard();
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message);
+      }
     });
   }
 
@@ -1083,7 +1126,7 @@
           </select></label>
         </form>
         <div class="stage-tabs" role="group" aria-label="Stage">
-          ${[['', 'All'], ...GROUPS.map((g) => [g[0], g[1]]), ...(STAGES.includes(f.status) ? [[f.status, LABEL.status[f.status]]] : [])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
+          ${[['', 'All'], ...GROUPS.map((g) => [g[0], g[1]]), ...(STAGES.includes(f.status) ? [[f.status, LABEL.status[f.status]]] : f.status === 'open' ? [['open', 'Open']] : [])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
         </div>
         <div class="chips" role="group" aria-label="Follow-up">
           ${dueChips.map(([v, l]) => html`<button type="button" class="chip" data-due="${v}" aria-pressed="${f.due === v}">${l}</button>`)}
@@ -1099,7 +1142,7 @@
       const box = qs('#leads-results');
       const counts = data.stage_counts || {};
       const all = Object.values(counts).reduce((a, n) => a + n, 0);
-      const countOf = (k) => (groupStages(k) || [k]).reduce((a, st) => a + (counts[st] || 0), 0);
+      const countOf = (k) => (k === 'open' ? STAGES.filter((st) => !DONE.includes(st)) : groupStages(k) || [k]).reduce((a, st) => a + (counts[st] || 0), 0);
       qsa('[data-count]').forEach((el) => { el.textContent = el.dataset.count ? countOf(el.dataset.count) : all; });
       const filtered = f.q || f.status || f.city || f.area || f.due;
       box.innerHTML = toHtml(html`
@@ -1245,7 +1288,7 @@
           </li>`)}</ul>` : ''}
         <div class="detail-actions">
           <a class="btn" href="#/leads/${l.id}/log">Log visit or call</a>
-          ${l.next_followup_date ? html`<button class="btn secondary" type="button" id="reschedule">Change date</button>` : ''}
+          ${l.next_followup_date ? html`<button class="btn secondary" type="button" id="reschedule">Change date</button>` : !DONE.includes(l.status) ? html`<button class="btn secondary" type="button" id="reschedule">Set follow-up</button>` : ''}
           <a class="btn secondary" href="${mapsHref(l)}" target="_blank" rel="noopener">${I.pin('icon sm')} Directions</a>
         </div>
         <dl class="kv">
@@ -1326,11 +1369,11 @@
           const fu = readFollowup(d);
           const r = await api('POST', `/leads/${l.id}/followup`, { ...fu, reason: d.reason }, {
             queue: {
-              label: fu.next_followup_date ? `Follow-up moved to ${fmtShort(fu.next_followup_date)}` : 'Follow-up cancelled',
+              label: fu.next_followup_date ? `Follow-up ${l.next_followup_date ? 'moved to' : 'set for'} ${fmtShort(fu.next_followup_date)}` : 'Follow-up cancelled',
               detail: d.reason, lead_id: l.id, lead_name: l.business_name,
             },
           });
-          toast(r.queued ? 'Saved on this phone. It will be sent when you have signal.' : d.fu_quick === 'none' ? 'Follow-up cancelled' : 'Follow-up date changed');
+          toast(r.queued ? 'Saved on this phone. It will be sent when you have signal.' : d.fu_quick === 'none' ? 'Follow-up cancelled' : l.next_followup_date ? 'Follow-up date changed' : 'Follow-up set');
           viewLead(params, id);
         } catch (err) { showError(form, err); }
       });
@@ -1414,7 +1457,7 @@
       ? ''
       : html`<fieldset class="fieldset"><legend>Whom did you meet? <span class="req" aria-hidden="true">*</span></legend>
           <div class="field">${seg('met_with', MET_OPTIONS, '')}</div>
-          <div class="field"><span class="label">Demo</span>${seg('demo', DEMO_OPTIONS, '')}</div></fieldset>`;
+          <div class="field"><span class="label">Demo <span class="req" data-demo-req aria-hidden="true">*</span></span>${seg('demo', DEMO_OPTIONS, '')}</div></fieldset>`;
 
     const contacts = html`<fieldset class="fieldset">
       <legend>Contact numbers</legend>
@@ -1492,6 +1535,7 @@
     bindFollowup(form);
     bindStageExtras(form, l.quote_amount || null);
     const clearDraft = editing ? () => {} : draftKeep(form, 'new-lead');
+    bindDemoReq(form);
 
     // Warn about numbers that are already in the system.
     const PHONES = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
@@ -1523,6 +1567,7 @@
       if (!d.area) missing.push('main area');
       if (!d.sub_area) missing.push('sub-area or road');
       if (!editing && !d.met_with) missing.push('whom you met');
+      if (!editing && demoMissing(d)) missing.push('whether you gave a demo');
       if (!PHONES.some((k) => d[k])) missing.push('at least one phone number');
       const stageIssue = stageProblem(d);
       if (stageIssue) missing.push(stageIssue);
@@ -1625,7 +1670,7 @@
             <p class="warn-box older-note" hidden>Older than the last visit or call (${l.last_contact_date ? fmtLong(l.last_contact_date) : ''}). It goes into the history on its date. The stage and the next follow-up stay as they are.</p>
             <div class="field"><span class="label">Whom did you meet?</span>${seg('met_with', MET_OPTIONS, '')}</div>
             ${field('Their name', html`<input class="input" name="met_name" maxlength="100">`)}
-            <div class="field"><span class="label">Demo</span>${seg('demo', DEMO_OPTIONS, '')}</div>
+            <div class="field"><span class="label">Demo <span class="req" data-demo-req aria-hidden="true">*</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>
             ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required></textarea>`, { required: true })}
             <div data-now-only>
               <div class="field"><span class="label">Stage</span>${seg('status', STAGES.map((st) => [st, LABEL.status[st]]), l.status)}</div>
@@ -1654,6 +1699,7 @@
     const syncKind = () => { geoWrap.hidden = form.elements.kind.value !== 'visit' || isOlder(); };
     on('input[name="kind"]', 'change', syncKind);
     syncKind();
+    bindDemoReq(form);
     const syncDate = () => {
       const older = isOlder();
       qs('.older-note', form).hidden = !older;
@@ -1674,6 +1720,8 @@
       e.preventDefault();
       const d = formData(form);
       const older = isOlder();
+      if (demoMissing(d) && !d.comment) return showError(form, new Error('Please add whether you gave a demo, and what they said.'));
+      if (demoMissing(d)) return showError(form, new Error('Please add whether you gave a demo (Demo done or Demo not done).'));
       if (!d.comment) return showError(form, new Error('Write what they said.'));
       if (d.date && d.date < addDays(today(), -EARLIEST_DAYS)) return showError(form, new Error('That date is more than 3 years ago. Check the year.'));
       const stageIssue = older ? null : stageProblem(d);
@@ -2650,6 +2698,17 @@
     </ul>`;
   }
 
+  // Of the leads visited or called in the dates, how many with a demo are won, against those without.
+  function demoBlock(e) {
+    if (!e || e.with_demo.leads + e.without_demo.leads === 0) {
+      return html`<p class="empty">No visits in these dates say whether a demo was given yet.</p>`;
+    }
+    const pct = (g) => (g.leads ? `${Math.round((g.won / g.leads) * 100)}%` : '–');
+    const row = (label, g) => html`<li><span>${label} <span class="muted small">${g.won} of ${plural(g.leads, 'lead')} won</span></span><span class="count">${pct(g)}</span></li>`;
+    return html`<ul class="reasons">${row('With a demo', e.with_demo)}${row('Without a demo', e.without_demo)}</ul>
+      <p class="pad small muted">Leads visited or called in these dates, split by whether they were given a demo. Won means Converted or Onboarded today. Visits from before the demo question was added are left out.</p>`;
+  }
+
   async function viewReports(params) {
     const token = state.navToken;
     const admin = isAdmin();
@@ -2699,12 +2758,12 @@
         ${team && r.people.length ? html`
           <h2 class="section-head"><span>By salesperson</span><a href="${csv}" download>Download (Excel CSV)</a></h2>
           <div class="table-wrap"><table class="team-table report-table">
-            <thead><tr><th scope="col">Name</th><th scope="col">Visits</th><th scope="col">Calls</th><th scope="col" title="Days with at least one visit or call">Days</th><th scope="col" title="Visits per day worked">Per day</th><th scope="col">New</th><th scope="col">Quotes</th><th scope="col">Won</th><th scope="col">Won ₹</th><th scope="col">Open ₹</th></tr></thead>
+            <thead><tr><th scope="col">Name</th><th scope="col">Visits</th><th scope="col">Calls</th><th scope="col" title="Days with at least one visit or call">Days</th><th scope="col" title="Visits per day worked">Per day</th><th scope="col">New</th><th scope="col">Quotes</th><th scope="col" title="Demos given">Demos</th><th scope="col">Won</th><th scope="col">Won ₹</th><th scope="col">Open ₹</th></tr></thead>
             <tbody>${r.people.map((p) => html`<tr>
               <td><button class="linkish" data-owner="${p.id}">${p.name}</button>${p.active ? '' : html` <span class="muted small">(left)</span>`}</td>
               <td class="num">${p.visits}</td><td class="num">${p.calls}</td><td class="num">${p.days_active}</td>
               <td class="num">${p.days_active ? oneDp(p.visits / p.days_active) : '–'}</td>
-              <td class="num">${p.new_leads}</td><td class="num">${p.moved.quotation_sent}</td><td class="num">${p.won}</td>
+              <td class="num">${p.new_leads}</td><td class="num">${p.moved.quotation_sent}</td><td class="num">${p.demos || 0}</td><td class="num">${p.won}</td>
               <td class="num">${p.won_value ? rupeesShort(p.won_value) : '–'}</td><td class="num">${p.open_value ? rupeesShort(p.open_value) : '–'}</td>
             </tr>`)}</tbody>
           </table></div>
@@ -2712,6 +2771,9 @@
 
         <h2 class="section-head"><span>Stage moves</span><a href="#/leads">All leads</a></h2>
         <p class="pad small muted">${movesLine(t.moved, 'in these dates')}</p>
+
+        <h2 class="section-head"><span>Demos</span><span class="count">${plural(t.demos || 0, 'demo')} given</span></h2>
+        ${demoBlock(r.demo_effect)}
 
         <h2 class="section-head"><span>Leads added in these dates: how far they got</span></h2>
         ${r.funnel.added ? html`${funnelList(r.funnel)}

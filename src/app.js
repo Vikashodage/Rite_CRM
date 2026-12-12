@@ -68,7 +68,11 @@ const LOST_REASONS = [
   'Too small',
   'Not needed now',
   'Owner not interested',
+  'No response',
 ];
+// A lead in an open stage whose follow-up was due this many days ago has gone cold.
+const COLD_DAYS = 30;
+const COLD_STAGES = ['visited', 'interested', 'quotation_sent', 'closing'];
 const MAX_AMOUNT = 100000000; // ₹10 crore: anything bigger is a typo
 
 const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.outlets, l.status, l.city,
@@ -447,6 +451,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (met_with && !MET_WITH.includes(met_with)) throw new HttpError(400, 'Unknown contact person.');
     const demo = body.demo || null;
     if (demo && !DEMO.includes(demo)) throw new HttpError(400, 'Demo is either done or not done.');
+    // Every visit says whether a demo was given, so demo numbers in Reports are complete. Calls may skip it.
+    if (kind === 'visit' && !demo) throw new HttpError(400, 'Choose Demo done or Demo not done for this visit.');
     const comment = str(body.comment, 2000);
     if (!comment) throw new HttpError(400, 'Write what they said.');
     let status_after = null;
@@ -1139,7 +1145,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const when = (d, t) => U.prettyDate(d) + (t ? ` ${U.prettyTime(t)}` : '');
     const from = lead.next_followup_date ? `from ${when(lead.next_followup_date, lead.next_followup_time)} ` : '';
     const comment = fu.next_followup_date
-      ? `Follow-up moved ${from}to ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
+      ? `${from ? `Follow-up moved ${from}to` : 'Follow-up set for'} ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
       : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
     db.transaction(() =>
       recordInteraction(lead, req.user.id, {
@@ -1200,7 +1206,20 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const scope = leadScope(req);
     const owner = ownerFilter(req);
 
-    const overdue = followupList(scope, 'l.next_followup_date < ?', [today]);
+    // Overdue splits in two: recent ones to update, and leads gone cold (due 30+ days ago, still open).
+    const coldSql = `l.next_followup_date < ? AND l.status IN ('${COLD_STAGES.join("', '")}')`;
+    const coldBefore = U.addDays(today, -COLD_DAYS);
+    const overdue = followupList(scope, `l.next_followup_date < ? AND NOT (${coldSql})`, [today, coldBefore]);
+    const cold = followupList(scope, coldSql, [coldBefore]);
+    // Open leads with no next step at all: nobody will be reminded about them.
+    const noNextWhere = `${scope.sql} AND l.next_followup_date IS NULL AND l.status NOT IN ('${DONE_STATUSES.join("', '")}')`;
+    const noNextCount = db.prepare(`SELECT COUNT(*) AS n FROM leads l WHERE ${noNextWhere}`).get(...scope.params).n;
+    const noNext = db
+      .prepare(
+        `SELECT ${LEAD_COLS}, ${LAST_COMMENT} FROM leads l JOIN users u ON u.id = l.owner_id
+         WHERE ${noNextWhere} ORDER BY COALESCE(l.last_contact_date, l.created_date), l.id LIMIT 5`
+      )
+      .all(...scope.params);
     const dueToday = followupList(scope, 'l.next_followup_date = ?', [today]);
     const dueTomorrow = followupList(scope, 'l.next_followup_date = ?', [tomorrow]);
     const nextDays = db
@@ -1257,6 +1276,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       moves_week: movesWeek,
       lost_reasons: lostReasons,
       overdue,
+      cold,
+      cold_days: COLD_DAYS,
+      no_next: noNext,
+      no_next_count: noNextCount,
       due_today: dueToday,
       due_tomorrow: dueTomorrow,
       next_days: nextDays,

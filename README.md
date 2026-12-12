@@ -10,10 +10,10 @@ Works in any phone browser and can be added to the home screen like an app. One 
 - Business name; type (Restaurant, Hotel, Lodge, Cafe, Gym, Salon, Spa, or Other with the type typed in); number of outlets
 - Stage: Visited → Interested → Quotation sent → Closing (negotiating the final terms) → Converted (deal signed, setup still to do) → Onboarded (set up and running), or Not interested
 - Quotation amount in rupees, required when a quotation is sent and updatable at Closing or Converted if the final price changed. The form reads the number back ("₹4,50,000: 4.5 lakh") so an extra zero is easy to catch. Every change of price is kept in the history.
-- A reason when a lead says no: Price too high, Using another provider, Happy with manual / register, Too small, Not needed now, Owner not interested, or typed in. Reviving the lead clears it.
+- A reason when a lead says no: Price too high, Using another provider, Happy with manual / register, Too small, Not needed now, Owner not interested, No response, or typed in. Reviving the lead clears it.
 - Place: city, main area (Powai, Thane, Mulund…), sub-area or road, shop number or landmark, and an optional GPS pin
 - Owner, manager and staff: name and mobile for each, plus a business number (shop or office phone) for when nobody gives a personal number. At least one number is required.
-- Full history: every visit and call with date, who you met, whether a demo was given (Demo done / Demo not done, optional), what they said, and the next follow-up
+- Full history: every visit and call with date, who you met, whether a demo was given (Demo done / Demo not done: required for every visit, optional for calls), what they said, and the next follow-up
 - Tap to call (opens the phone dialer) or WhatsApp any mobile; landlines get a call button only. Every row in the lists has a WhatsApp button beside the call button. "Directions" opens Google Maps.
 
 **Cities and areas**
@@ -24,8 +24,10 @@ Works in any phone browser and can be added to the home screen like an app. One 
 
 **Follow-ups**
 - Each visit or call sets the next follow-up: later today, tomorrow, in 2 days, in 3 days, in a week, in 15 days, in a month, any date, or no follow-up; a time on the hour (9 am to 9 pm) or any time; visit or call; and what to do next (Send quotation, Give demo, Meet the owner, Revisit, Close the deal, Setup, Collect payment, or typed). For later today only the hours still ahead can be picked.
-- Home screen: overdue, today (sorted by time), tomorrow, a count for the rest of the week, the pipeline, how many leads moved to each stage this week, and "Why they said no" with a count per reason
+- Home screen: overdue, today (sorted by time), tomorrow, a count for the rest of the week, leads gone cold, leads with no next step, the pipeline, how many leads moved to each stage this week, and "Why they said no" with a count per reason
 - Overdue: tapping an overdue lead (on Home or Plan) opens the form to write what happened, with what was due shown at the top. Saving it goes into the history and sets the next follow-up. "Not done yet? Change the date" moves the date without logging a visit.
+- Gone cold: a lead in Visited, Interested, Quotation sent or Closing whose follow-up was due more than 30 days ago is listed under **Gone cold** instead of Overdue (and leaves the overdue count on the app icon). **Mark dropped** moves it to Not interested with the reason "No response" and a note of how long it waited, after a confirmation. Converted leads are never marked cold.
+- No next step: open leads with no follow-up date are listed on Home (the five oldest, with a link to all of them). Tapping one opens **Set follow-up** on its page.
 - The pipeline in five boxes: **All leads visited**, then where they are now: **In follow-up** (Visited, Interested, Quotation sent), **Closing**, **Won** (Converted, Onboarded) and **Dropped** (Not interested). The four add up to the total. Each shows the rupee value of its quotations, and opens the list of those leads. Each lead still has one of the seven stages.
 - Leads screen: the same groups as tabs with their counts; filter by area and follow-up; sort by most outlets, highest quotation, or longest in stage
 
@@ -52,7 +54,8 @@ Works in any phone browser and can be added to the home screen like an app. One 
 **Reports**
 - **Team → Reports** (salespeople: **Me → My report**) for this week, this month, last month, the last 3 months or any dates.
 - Totals for visits, calls, new leads, deals won (count and ₹) and open quotations today, then a day-by-day chart of visits and calls (weekly over two months), with a table view.
-- Per salesperson: visits, calls, days worked, visits per day worked, new leads, quotations sent, wins, won ₹ and open ₹. Tap a name to see only theirs; download the table for Excel.
+- Demos: how many were given, and of the leads visited or called in those dates, the share won (Converted or Onboarded today) with a demo against without one.
+- Per salesperson: visits, calls, days worked, visits per day worked, new leads, quotations sent, demos given, wins, won ₹ and open ₹. The download also has leads won after their demo. Tap a name to see only theirs; download the table for Excel.
 - How far the leads added in those dates got (Interested, Quotation sent, Closing, Converted, Onboarded, Not interested), and why leads said no.
 - Visits, calls and new leads count for whoever logged them. Stage moves, wins and money count for the lead's salesperson.
 
@@ -185,7 +188,7 @@ Everything is in one file (`rite-crm.db`).
 npm test
 ```
 
-The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, reminders (encryption checked against an independent implementation, 9 am summary, timed reminder, each sent once), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, the admin's city list, demo done or not, the pipeline groups, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, Excel and CSV export (the Excel file is read back to check dates, numbers and phone numbers), the forgotten-password reset, the admin's own mobile and PIN login, typing in old records with their real dates, and upgrading a first-version database.
+The tests cover login with mobile number and PIN (wrong PINs, lockout that doubles, guesses sent all at once, easy PINs refused, role changes, the PIN key), admin password limits, deleted leads and restore, the activity log, backups, reports, Excel import (dates, amounts, stage words, duplicates, undo), saves sent twice and saves made offline on an earlier day, reminders (encryption checked against an independent implementation, 9 am summary, timed reminder, each sent once), the rule that salespeople can't see or change each other's data, admin-only actions, cities and area spelling, the admin's city list, demo done or not (required on visits), demo numbers in Reports, leads gone cold and leads with no next step, the pipeline groups, follow-up dates and times, quotation amounts and not-interested reasons, stage moves and days in stage, the pipeline, reassignment, deactivation, Excel and CSV export (the Excel file is read back to check dates, numbers and phone numbers), the forgotten-password reset, the admin's own mobile and PIN login, typing in old records with their real dates, and upgrading a first-version database.
 
 Code layout:
 - `server.js`: starts the app, creates the first admin, applies `ADMIN_RESET_PASSWORD`

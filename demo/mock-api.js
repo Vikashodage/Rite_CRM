@@ -109,7 +109,9 @@
   const TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
   const PHONES = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
   const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-  const LOST_REASONS = ['Price too high', 'Using another provider', 'Happy with manual / register', 'Too small', 'Not needed now', 'Owner not interested'];
+  const LOST_REASONS = ['Price too high', 'Using another provider', 'Happy with manual / register', 'Too small', 'Not needed now', 'Owner not interested', 'No response'];
+  const COLD_DAYS = 30;
+  const COLD_STAGES = ['visited', 'interested', 'quotation_sent', 'closing'];
   function amount(v) {
     if (v === null || v === undefined || v === '') return null;
     const n = Number(String(v).replace(/[₹,\s]/g, ''));
@@ -205,7 +207,7 @@
       s.visits.forEach((v, i) => {
         db.acts.push({
           id: ++db.n.a, lead_id: l.id, user_id: owner, kind: v.kind, date: addDays(t, v.ago), met_with: v.met,
-          met_name: s[v.met] ? s[v.met][0] : null, comment: v.said, status_after: v.status || null, status_from: from[i], ...fu(v),
+          met_name: s[v.met] ? s[v.met][0] : null, demo: v.demo || (v.kind === 'visit' ? 'not_done' : null), comment: v.said, status_after: v.status || null, status_from: from[i], ...fu(v),
           quote_amount: v.amount || null, lost_reason: v.reason || null,
           latitude: null, longitude: null, created_at: nowIso(),
         });
@@ -400,6 +402,7 @@
     if (!comment) throw new E(400, 'Write what they said.');
     if (b.status && !STATUSES.includes(b.status)) throw new E(400, 'Unknown status.');
     if (b.demo && !DEMO.includes(b.demo)) throw new E(400, 'Demo is either done or not done.');
+    if (kind === 'visit' && !b.demo) throw new E(400, 'Choose Demo done or Demo not done for this visit.');
     return {
       kind, date, met_with: b.met_with || null, met_name: str(b.met_name, 100), demo: b.demo || null, comment, status_after: b.status || null,
       quote_amount: amount(b.quote_amount), lost_reason: b.status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null,
@@ -756,7 +759,7 @@
     const reason = str(b.reason, 300);
     const from = l.next_followup_date ? `from ${when(l.next_followup_date, l.next_followup_time)} ` : '';
     const comment = fu.next_followup_date
-      ? `Follow-up moved ${from}to ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
+      ? `${from ? `Follow-up moved ${from}to` : 'Follow-up set for'} ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
       : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
     record(l, u.id, { kind: 'note', date: day(), met_with: null, met_name: null, comment, status_after: null, ...fu, latitude: null, longitude: null });
     return { lead: out(l), interactions: history(l) };
@@ -783,6 +786,11 @@
       reasonCount.set(r.toLowerCase(), e);
     }
     const lostReasons = [...reasonCount.values()].sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason));
+    // Same as src/app.js: overdue 30+ days in an open stage has gone cold; open leads with no date have no next step.
+    const isCold = (l) => l.next_followup_date && l.next_followup_date < addDays(t, -COLD_DAYS) && COLD_STAGES.includes(l.status);
+    const noNext = leads
+      .filter((l) => !l.next_followup_date && !DONE.includes(l.status))
+      .sort((a, b) => (a.last_contact_date || a.created_date || '').localeCompare(b.last_contact_date || b.created_date || '') || a.id - b.id);
     const ids = new Set(leads.map((l) => l.id));
     const wk0 = weekStart(t);
     const movesWeek = Object.fromEntries(STATUSES.map((x) => [x, 0]));
@@ -796,7 +804,11 @@
       pipeline_value: pipelineValue,
       moves_week: movesWeek,
       lost_reasons: lostReasons,
-      overdue: list((d) => d < t),
+      overdue: leads.filter((l) => l.next_followup_date && l.next_followup_date < t && !isCold(l)).sort(fuSort).map(out),
+      cold: leads.filter(isCold).sort(fuSort).map(out),
+      cold_days: COLD_DAYS,
+      no_next: noNext.slice(0, 5).map(out),
+      no_next_count: noNext.length,
       due_today: list((d) => d === t),
       due_tomorrow: list((d) => d === tom),
       next_days: Object.keys(counts).sort().map((date) => ({ date, n: counts[date] })),
@@ -844,7 +856,7 @@
     const inRange = (d) => d >= from && d <= to;
     const leadOf = (id) => db.leads.find((l) => l.id === id);
     const blank = (id) => ({ id, visits: 0, calls: 0, days_active: 0, new_leads: 0,
-      moved: Object.fromEntries([...PATH.slice(1), 'not_interested'].map((s) => [s, 0])), won: 0, won_value: 0, open_quotes: 0, open_value: 0 });
+      moved: Object.fromEntries([...PATH.slice(1), 'not_interested'].map((s) => [s, 0])), won: 0, won_value: 0, open_quotes: 0, open_value: 0, demos: 0, demo_won: 0 });
     const people = new Map();
     const person = (id) => { if (!people.has(id)) people.set(id, blank(id)); return people.get(id); };
     const daily = new Map();
@@ -892,6 +904,27 @@
       person(l.owner_id).open_quotes++;
       person(l.owner_id).open_value += l.quote_amount || 0;
     }
+    // Demos (same as src/reports.js).
+    const isWon = (l) => l && (l.status === 'converted' || l.status === 'onboarded');
+    const demoWon = new Map();
+    for (const a of db.acts) {
+      if (a.demo !== 'done' || !inRange(a.date) || (owner && a.user_id !== owner)) continue;
+      const l = db.leads.find((x) => x.id === a.lead_id);
+      if (!l) continue;
+      person(a.user_id).demos++;
+      if (isWon(l)) { const k = a.user_id + ':' + l.id; if (!demoWon.has(k)) { demoWon.set(k, 1); person(a.user_id).demo_won++; } }
+    }
+    const demoEffect = { with_demo: { leads: 0, won: 0 }, without_demo: { leads: 0, won: 0 } };
+    for (const l of db.leads) {
+      if (!mine(l)) continue;
+      const acts = db.acts.filter((a) => a.lead_id === l.id);
+      if (!acts.some((a) => inRange(a.date) && (a.kind === 'visit' || a.kind === 'call'))) continue;
+      const said = acts.filter((a) => a.demo && a.date <= to);
+      if (!said.length) continue;
+      const g = said.some((a) => a.demo === 'done') ? demoEffect.with_demo : demoEffect.without_demo;
+      g.leads++;
+      if (isWon(l)) g.won++;
+    }
     const funnel = { added: 0, reached: Object.fromEntries(PATH.slice(1).map((s) => [s, 0])), not_interested: 0 };
     for (const l of db.leads) {
       if (l.import_id || !inRange(l.created_date) || !mine(l)) continue;
@@ -912,10 +945,11 @@
       owner: owner ? { id: owner, name: (db.users.find((u) => u.id === owner) || {}).name || null } : null,
       days,
       people: rows,
-      totals: { visits: sum('visits'), calls: sum('calls'), new_leads: sum('new_leads'), won: sum('won'), won_value: sum('won_value'),
+      totals: { visits: sum('visits'), calls: sum('calls'), new_leads: sum('new_leads'), won: sum('won'), won_value: sum('won_value'), demos: sum('demos'),
         moved: Object.fromEntries(Object.keys(blank(0).moved).map((s) => [s, rows.reduce((n, x) => n + x.moved[s], 0)])) },
       pipeline,
       funnel,
+      demo_effect: demoEffect,
       lost_reasons: [...lost.values()].map((e) => ({ reason: e.reason, n: e.ids.size })).sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason)),
     };
   });
