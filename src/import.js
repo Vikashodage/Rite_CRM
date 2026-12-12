@@ -139,7 +139,7 @@ function registerImport(api, { db, q, audit, requireAdmin, parseLead, snapPlace,
             lead_id: info.lastInsertRowid, user_id: req.user.id, kind: 'note', date: today, met_with: null, met_name: null,
             comment: r.comment, status_after: null, status_from: r.lead.status, next_followup_date: r.next_followup_date,
             next_followup_time: null, next_followup_type: r.next_followup_date ? 'visit' : null, next_followup_note: null,
-            quote_amount: null, lost_reason: null, latitude: null, longitude: null, created_at: now,
+            quote_amount: null, lost_reason: null, latitude: null, longitude: null, demo: null, created_at: now,
           });
         }
       }

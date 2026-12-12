@@ -49,6 +49,7 @@ function client(at) {
     get: (p, o) => call('GET', p, undefined, o),
     post: (p, b, o) => call('POST', p, b ?? {}, o),
     patch: (p, b, o) => call('PATCH', p, b, o),
+    put: (p, b, o) => call('PUT', p, b, o),
     del: (p, o) => call('DELETE', p, undefined, o),
     login: async (username, password) => {
       const r = await call('POST', '/login', { username, password });
@@ -1585,6 +1586,90 @@ test('typing in old records: back-dated new lead, older visits go into history o
     });
     assert.equal(own.status, 201, JSON.stringify(own.data));
     assert.deepEqual([own.data.lead.created_date, own.data.lead.last_contact_date], [today, d(5)]);
+  } finally {
+    f.close();
+  }
+});
+
+test('city list: fixed by the admin; salespeople and leads use only listed cities', async () => {
+  const f = await freshServer();
+  try {
+    const { boss, at, db } = f;
+    // Before any list is saved, any city is accepted (as before).
+    const s = await boss.post('/users', { name: 'Ravi Patil', mobile: '9876543210', city: 'Mumbai', pin: '482913' });
+    assert.equal(s.status, 201, JSON.stringify(s.data));
+    // An existing install starts with the cities already in use.
+    createApp({ db });
+    assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM settings WHERE key = 'cities'").get().value), ['Mumbai']);
+    assert.deepEqual((await boss.get('/meta')).data.cities, ['Mumbai']);
+    // The admin adds cities; spaces and repeats are cleaned up.
+    let r = await boss.put('/cities', { cities: ['Mumbai', ' pune ', 'Pune', 'Nashik'] });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.deepEqual(r.data.cities, ['Mumbai', 'pune', 'Nashik']);
+    assert.deepEqual((await boss.get('/meta')).data.cities, ['Mumbai', 'pune', 'Nashik']);
+    const ravi = client(at);
+    await ravi.pinLogin('9876543210', '482913');
+    assert.equal((await ravi.put('/cities', { cities: [] })).status, 403, 'only the admin');
+    // A city where someone works can't be taken off.
+    assert.match((await boss.put('/cities', { cities: ['pune'] })).data.error, /Ravi Patil works in Mumbai/);
+    // Unlisted cities are refused for new people, for moves and for the admin's leads.
+    assert.match((await boss.post('/users', { name: 'Asha', mobile: '9876500000', city: 'Delhi', pin: '583920' })).data.error, /Delhi is not on the city list/);
+    r = await boss.post('/users', { name: 'Asha', mobile: '9876500000', city: 'PUNE', pin: '583920' });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.equal(r.data.user.city, 'pune', 'spelled as on the list');
+    assert.match((await boss.patch(`/users/${s.data.user.id}`, { city: 'Delhi' })).data.error, /not on the city list/);
+    assert.equal((await boss.patch(`/users/${s.data.user.id}`, { city: 'Nashik' })).status, 200);
+    assert.match((await boss.post('/leads', { business_name: 'X', owner_mobile: '9000000001', city: 'Delhi' })).data.error, /not on the city list/);
+    const lead = await boss.post('/leads', { business_name: 'Y', owner_mobile: '9000000002', city: 'nashik' });
+    assert.equal(lead.status, 201, JSON.stringify(lead.data));
+    assert.equal(lead.data.lead.city, 'Nashik');
+    // A salesperson never chooses: their leads go under their city.
+    r = await ravi.post('/leads', { business_name: 'Z', owner_mobile: '9000000003', city: 'Delhi', area: 'Gangapur Road' });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.equal(r.data.lead.city, 'Nashik');
+    // Mumbai is free now, so it can go. The change is in the activity log.
+    assert.equal((await boss.put('/cities', { cities: ['pune', 'Nashik', 'Thane'] })).status, 200);
+    const log = db.prepare("SELECT summary FROM audit_log WHERE action = 'cities' ORDER BY id").all().map((x) => x.summary);
+    assert.deepEqual(log, ['Changed the city list: added pune, Nashik', 'Changed the city list: added Thane; removed Mumbai']);
+    assert.ok(JSON.stringify((await boss.get('/audit?kind=team')).data).includes('added Thane'));
+  } finally {
+    f.close();
+  }
+});
+
+test('demo done or not; the pipeline groups on Home and the Leads tabs', async () => {
+  const f = await freshServer();
+  try {
+    const { boss } = f;
+    const add = (name, mobile, visit) => boss.post('/leads', { business_name: name, owner_mobile: mobile, city: 'Pune', visit: { kind: 'visit', comment: 'Visited', ...visit } });
+    let r = await add('A', '9000000101', { demo: 'done', status: 'interested' });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const a = r.data.lead;
+    assert.equal((await boss.get(`/leads/${a.id}`)).data.interactions[0].demo, 'done');
+    assert.match((await add('B', '9000000102', { demo: 'maybe' })).data.error, /Demo is either done or not done/);
+    r = await boss.post(`/leads/${a.id}/interactions`, { kind: 'call', comment: 'Called back', demo: 'not_done', status: 'closing' });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.deepEqual(r.data.interactions.map((i) => i.demo), ['not_done', 'done']);
+    await add('C', '9000000103', {});
+    await add('D', '9000000104', { status: 'quotation_sent', quote_amount: 12000 });
+    await add('E', '9000000105', { status: 'converted', quote_amount: 30000 });
+    await add('F', '9000000106', { status: 'not_interested', lost_reason: 'Price' });
+    const names = async (status) => (await boss.get(`/leads?status=${status}`)).data.leads.map((l) => l.business_name).sort();
+    assert.deepEqual(await names('follow_up'), ['C', 'D']);
+    assert.deepEqual(await names('closing'), ['A']);
+    assert.deepEqual(await names('won'), ['E']);
+    assert.deepEqual(await names('dropped'), ['F']);
+    assert.deepEqual(await names('quotation_sent'), ['D'], 'single stages still work');
+    // The Excel file has a Demo column on the visits sheet.
+    const { readSheet } = require('../src/sheet');
+    const core = require('../src/sheet-core');
+    const zlib = require('zlib');
+    const x = (await boss.get('/export/leads.xlsx', { raw: true })).data;
+    const sheet2 = zlib.inflateRawSync(core.zipEntries(x).get('xl/worksheets/sheet2.xml').data).toString();
+    assert.match(sheet2, />Demo</);
+    assert.match(sheet2, />Done</);
+    assert.match(sheet2, />Not done</);
+    assert.ok(readSheet(x, 'x.xlsx').length > 1);
   } finally {
     f.close();
   }

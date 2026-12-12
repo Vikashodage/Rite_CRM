@@ -103,6 +103,8 @@
     converted: 'Converted', onboarded: 'Onboarded', not_interested: 'Not interested',
   };
   const DONE = ['onboarded', 'not_interested'];
+  const STAGE_GROUPS = { follow_up: ['visited', 'interested', 'quotation_sent'], closing: ['closing'], won: ['converted', 'onboarded'], dropped: ['not_interested'] };
+  const DEMO = ['done', 'not_done'];
   const MET = ['owner', 'manager', 'staff', 'other'];
   const TYPES = ['Restaurant', 'Hotel', 'Lodge', 'Cafe', 'Gym', 'Salon', 'Spa'];
   const PHONES = ['owner_mobile', 'manager_mobile', 'staff_mobile', 'business_mobile'];
@@ -127,7 +129,7 @@
   const when = (d, t) => pretty(d) + (t ? ` ${prettyTime(t)}` : '');
 
   // ---------- sample data (demo/sample-data.js) ----------
-  const db = { users: [], leads: [], acts: [], audit: [], trash: [], imports: [], me: null, n: { u: 0, l: 0, a: 0, g: 0 } };
+  const db = { users: [], leads: [], acts: [], audit: [], trash: [], imports: [], cities: null, me: null, n: { u: 0, l: 0, a: 0, g: 0 } };
   // Activity log, as on the server (src/history.js).
   const FIELD_WORDS = { business_name: 'business name', business_type: 'business type', outlets: 'outlets', city: 'city', area: 'area',
     sub_area: 'sub-area', address: 'shop no. / building', latitude: 'location', longitude: 'location', owner_name: 'owner name',
@@ -218,6 +220,7 @@
         details: { manager_mobile: ['9820011199', first.manager_mobile] } });
     }
     for (const u of db.users.filter((x) => x.role === 'sales')) log(u.id, 'login', 'Logged in', { subject: u.id, at: ago(1, 5) });
+    db.cities = citiesInUse();
   })();
 
   // ---------- access rules ----------
@@ -316,6 +319,22 @@
     }
     return c;
   }
+  // The admin's city list (same as src/app.js).
+  function citiesInUse() {
+    const count = new Map();
+    for (const c of [...db.users.map((x) => x.city), ...db.leads.map((l) => l.city)].filter(Boolean)) {
+      const e = count.get(c.toLowerCase()) || { v: c, n: 0 };
+      e.n++;
+      count.set(c.toLowerCase(), e);
+    }
+    return [...count.values()].sort((a, b) => b.n - a.n || a.v.localeCompare(b.v)).map((e) => e.v);
+  }
+  function listedCity(name) {
+    if (!name || !db.cities) return name;
+    const hit = db.cities.find((c) => c.toLowerCase() === String(name).trim().toLowerCase());
+    if (!hit) throw new E(400, `${name} is not on the city list. Add it on Team, under Cities, first.`);
+    return hit;
+  }
   function cityFor(u, ownerId, requested) {
     if (u.role !== 'admin' && u.city) return u.city;
     if (requested) return requested;
@@ -380,8 +399,9 @@
     const comment = str(b.comment, 2000);
     if (!comment) throw new E(400, 'Write what they said.');
     if (b.status && !STATUSES.includes(b.status)) throw new E(400, 'Unknown status.');
+    if (b.demo && !DEMO.includes(b.demo)) throw new E(400, 'Demo is either done or not done.');
     return {
-      kind, date, met_with: b.met_with || null, met_name: str(b.met_name, 100), comment, status_after: b.status || null,
+      kind, date, met_with: b.met_with || null, met_name: str(b.met_name, 100), demo: b.demo || null, comment, status_after: b.status || null,
       quote_amount: amount(b.quote_amount), lost_reason: b.status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null,
       ...parseFu(b, t), latitude: b.latitude ? Number(b.latitude) : null, longitude: b.longitude ? Number(b.longitude) : null,
     };
@@ -551,7 +571,7 @@
       cityCount.set(c.toLowerCase(), e);
     }
     const cities = isAdmin
-      ? [...cityCount.values()].sort((a, b) => b.n - a.n).map((e) => e.v)
+      ? db.cities || [...cityCount.values()].sort((a, b) => b.n - a.n).map((e) => e.v)
       : [...new Set([myCity, ...mine.map((l) => l.city)].filter(Boolean))];
     const last = db.leads.filter((l) => l.created_by === u.id && l.area).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id))[0];
     const o = {
@@ -562,6 +582,28 @@
     return o;
   });
 
+  route('PUT', /^\/cities$/, (q, b) => {
+    const a = admin();
+    if (!Array.isArray(b.cities)) throw new E(400, 'Send the list of cities.');
+    const list = [];
+    for (const c of b.cities) {
+      const name = clean(str(c, 80));
+      if (name && !list.some((x) => x.toLowerCase() === name.toLowerCase())) list.push(name);
+    }
+    if (list.length > 100) throw new E(400, 'Keep the list to 100 cities.');
+    const before = db.cities || citiesInUse();
+    const lc = (x) => x.toLowerCase();
+    const removed = before.filter((c) => !list.some((x) => lc(x) === lc(c)));
+    for (const c of removed) {
+      const who = db.users.filter((x) => x.active && x.role === 'sales' && x.city && lc(x.city) === lc(c)).map((x) => x.name).sort();
+      if (who.length) throw new E(400, `${who.join(', ')} ${who.length === 1 ? 'works' : 'work'} in ${c}. Give them another city first.`);
+    }
+    const added = list.filter((c) => !before.some((x) => lc(x) === lc(c)));
+    db.cities = list;
+    const said = [added.length ? `added ${added.join(', ')}` : '', removed.length ? `removed ${removed.join(', ')}` : ''].filter(Boolean);
+    if (said.length) log(a.id, 'cities', `Changed the city list: ${said.join('; ')}`);
+    return { cities: list };
+  });
   route('GET', /^\/leads$/, (q) => {
     const t = today();
     let rows = scoped(q);
@@ -587,6 +629,7 @@
     const stageCounts = Object.fromEntries(STATUSES.map((x) => [x, rows.filter((l) => l.status === x).length]));
     const st = q.get('status');
     if (STATUSES.includes(st)) rows = rows.filter((l) => l.status === st);
+    else if (STAGE_GROUPS[st]) rows = rows.filter((l) => STAGE_GROUPS[st].includes(l.status));
     else if (st === 'open') rows = rows.filter((l) => !DONE.includes(l.status));
     const sorts = {
       recent: (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : b.id - a.id),
@@ -619,7 +662,7 @@
     const data = parseLead(b, false);
     onePhone(data);
     const owner = u.role === 'admin' && b.owner_id ? activeUser(b.owner_id).id : u.id;
-    data.city = cityFor(u, owner, data.city);
+    data.city = cityFor(u, owner, u.role === 'admin' ? listedCity(data.city) : data.city);
     snapPlace(data);
     const visit = b.visit ? parseAct(b.visit, t) : null;
     if (visit) checkStage(visit.status_after, visit, data);
@@ -647,6 +690,7 @@
       c.owner_id = activeUser(b.owner_id).id;
     }
     if (u.role !== 'admin' && u.city) delete c.city;
+    if (c.city && String(c.city).toLowerCase() !== String(l.city || '').toLowerCase()) c.city = listedCity(c.city);
     if (c.area && c.city === undefined) c.city = l.city;
     snapPlace(c);
     if (c.status === l.status) delete c.status;
@@ -1004,7 +1048,7 @@
       if (!username || !/^[a-zA-Z0-9._-]{3,40}$/.test(username)) throw new E(400, 'Username: 3–40 letters, numbers, dots, dashes or underscores.');
       if (db.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) throw new E(400, 'That username is taken.');
     }
-    const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
+    const city = snapPlace({ city: listedCity(clean(str(b.city, 80))) }).city;
     let id;
     if (role === 'sales') {
       const mobile = loginMobile(b.mobile);
@@ -1031,7 +1075,9 @@
     // An admin's PIN belongs to the number they set it up with.
     if (role === 'admin' && u.pin && c.mobile !== undefined && key10(c.mobile || '') !== key10(u.mobile || '')) c.pin = null;
     if (b.city !== undefined) {
-      c.city = snapPlace({ city: clean(str(b.city, 80)) }).city || null;
+      const named = clean(str(b.city, 80));
+      const same = named && String(named).toLowerCase() === String(u.city || '').toLowerCase();
+      c.city = snapPlace({ city: same ? named : listedCity(named) }).city || null;
       if (!c.city && role === 'sales') throw new E(400, 'A salesperson needs a city.');
     }
     if (b.password !== undefined) {
@@ -1091,7 +1137,7 @@
   });
 
   // ---------- activity log and deleted leads ----------
-  const KINDS = { leads: (a) => a.startsWith('lead.') || a.startsWith('import'), team: (a) => a.startsWith('user.'), logins: (a) => a.startsWith('login'),
+  const KINDS = { leads: (a) => a.startsWith('lead.') || a.startsWith('import'), team: (a) => a.startsWith('user.') || a === 'cities', logins: (a) => a.startsWith('login'),
     downloads: (a) => a.startsWith('export.') || a.startsWith('backup.') };
   const nameOf = (id) => (db.users.find((u) => u.id === id) || {}).name || null;
   const auditRows = (keep) => db.audit.filter(keep).sort((a, b) => b.id - a.id).map((e) => ({

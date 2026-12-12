@@ -344,7 +344,29 @@
     },
   };
   const MET_OPTIONS = [['owner', 'Owner'], ['manager', 'Manager'], ['staff', 'Staff']];
-  const NEXT_STEPS = ['Send quotation', 'Give demo', 'Meet the owner', 'Close the deal', 'Setup', 'Collect payment'];
+  const NEXT_STEPS = ['Send quotation', 'Give demo', 'Meet the owner', 'Revisit', 'Close the deal', 'Setup', 'Collect payment'];
+  const DEMO_OPTIONS = [['done', 'Demo done'], ['not_done', 'Demo not done']];
+  const DEMO_LABEL = { done: 'Demo done', not_done: 'Demo not done' };
+  // Follow-up times are whole hours, through the working day.
+  const FOLLOWUP_HOURS = Array.from({ length: 13 }, (_, i) => `${pad2(i + 9)}:00`);
+  // The pipeline in plain groups (same as the server). Each lead still has one of the 7 stages.
+  const GROUPS = [
+    ['follow_up', 'In follow-up', ['visited', 'interested', 'quotation_sent'], 'Visited, interested, quotation sent'],
+    ['closing', 'Closing', ['closing'], ''],
+    ['won', 'Won', ['converted', 'onboarded'], 'Converted, onboarded'],
+    ['dropped', 'Dropped', ['not_interested'], 'Not interested'],
+  ];
+  const groupStages = (key) => (GROUPS.find((g) => g[0] === key) || [])[2] || null;
+  // A city is picked from the admin's list.
+  function citySelect(current) {
+    const list = [...((state.meta && state.meta.cities) || [])];
+    const same = (c) => current && c.toLowerCase() === String(current).toLowerCase();
+    if (current && !list.some(same)) list.push(current);
+    return html`<select class="input" name="city">
+      <option value="">${list.length ? 'Choose a city' : 'No cities yet: add them on Team'}</option>
+      ${list.map((c) => html`<option value="${c}" ${new Raw(same(c) ? 'selected' : '')}>${c}</option>`)}
+    </select>`;
+  }
   // Stages where no further follow-up is expected.
   const DONE = ['onboarded', 'not_interested'];
   // Stages where the quotation amount matters (and is shown).
@@ -561,20 +583,23 @@
   }
 
   // A lead row in any list.
-  function leadRow(l, { showStamp = true } = {}) {
+  function leadRow(l, { showStamp = true, update = false } = {}) {
     const pc = primaryContact(l);
     const sub = l.next_followup_note || l.last_comment || '';
     const price = l.quote_amount && PRICED.includes(l.status) ? rupeesShort(l.quote_amount) : null;
     const meta = [place(l), outletsText(l), isAdmin() ? l.salesperson : null].filter(Boolean).join(' – ');
     return html`<li class="ledger-row ${showStamp ? dueClass(l.next_followup_date) : 'no-stamp'}">
       ${showStamp ? stamp(l.next_followup_date, l.next_followup_type, false, l.next_followup_time) : ''}
-      <a class="ledger-main" href="#/leads/${l.id}">
+      <a class="ledger-main" href="${update ? `#/leads/${l.id}/log?kind=${l.next_followup_type === 'call' ? 'call' : 'visit'}` : `#/leads/${l.id}`}">
         <span class="ledger-title">${l.business_name}</span>
         ${sub ? html`<span class="ledger-sub">${sub}</span>` : ''}
         <span class="ledger-tags">${badge(l)}${price ? html`<span class="price">${price}</span>` : ''}</span>
         <span class="ledger-meta">${meta || (l.business_type || '')}</span>
       </a>
-      ${pc ? html`<a class="call-btn" href="${telHref(pc.phone)}" aria-label="Call ${pc.name}">${I.phone()}</a>` : html`<span></span>`}
+      <span class="row-btns">
+        ${pc && !isLandline(pc.phone) ? html`<a class="call-btn wa" href="${waHref(pc.phone)}" target="_blank" rel="noopener" aria-label="WhatsApp ${pc.name}">${I.chat()}</a>` : ''}
+        ${pc ? html`<a class="call-btn" href="${telHref(pc.phone)}" aria-label="Call ${pc.name}">${I.phone()}</a>` : ''}
+      </span>
     </li>`;
   }
 
@@ -761,8 +786,11 @@
     const quick = [
       ['0', 'Later today'],
       ['1', 'Tomorrow'],
+      ['2', 'In 2 days'],
       ['3', 'In 3 days'],
       ['7', 'In a week'],
+      ['15', 'In 15 days'],
+      ['30', 'In a month'],
       ['none', 'No follow-up'],
     ];
     return html`<fieldset class="fieldset" data-followup>
@@ -771,7 +799,10 @@
       <div class="field">${seg('fu_quick', quick, values.fu_quick || '')}</div>
       <div class="row-2">
         ${field('Date', html`<input class="input" type="date" name="next_followup_date" min="${t}" value="${values.next_followup_date || ''}">`)}
-        ${field('Time', html`<input class="input" type="time" name="next_followup_time" step="900" value="${values.next_followup_time || ''}">`)}
+        ${field('Time', html`<select class="input" name="next_followup_time">
+          <option value="">Any time</option>
+          ${[...new Set([...FOLLOWUP_HOURS, ...(values.next_followup_time ? [values.next_followup_time] : [])])].sort().map((v) => html`<option value="${v}" ${new Raw(v === values.next_followup_time ? 'selected' : '')}>${fmtTime(v)}</option>`)}
+        </select>`)}
       </div>
       <div class="field"><span class="label">Visit or call</span>${seg('next_followup_type', [['visit', 'Visit'], ['call', 'Call']], values.next_followup_type || 'visit')}</div>
       <div class="field">
@@ -794,10 +825,16 @@
       date.disabled = none;
       time.disabled = none;
       if (none) { date.value = ''; time.value = ''; }
+      // Later today: only the hours still ahead.
+      const hourNow = new Date().getHours();
+      [...time.options].forEach((o) => { o.disabled = !!o.value && date.value === today() && Number(o.value.slice(0, 2)) <= hourNow; });
+      if (time.selectedOptions[0] && time.selectedOptions[0].disabled) time.value = '';
       const type = form.elements.next_followup_type.value;
       if (none) summary.textContent = 'No follow-up will be scheduled.';
       else if (!date.value) summary.textContent = '';
-      else {
+      else if (date.value === today() && ![...time.options].some((o) => o.value && !o.disabled)) {
+        summary.textContent = 'No hours are left today. Choose Tomorrow.';
+      } else {
         const isToday = date.value === today();
         const when = `${LABEL.kind[type]} ${relDay(date.value)}${time.value ? ` at ${fmtTime(time.value)}` : ''}${isToday ? '' : `, ${fmtLong(date.value)}`}.`;
         summary.textContent = isToday
@@ -844,7 +881,11 @@
   function followupProblem(d, status) {
     if (d.fu_quick === 'none' || DONE.includes(status)) return null;
     if (!d.next_followup_date) return 'a follow-up date (or choose "No follow-up")';
-    if (d.next_followup_date === today() && !d.next_followup_time) return 'a time for the follow-up later today';
+    if (d.next_followup_date === today() && !d.next_followup_time) {
+      return new Date().getHours() >= Number(FOLLOWUP_HOURS[FOLLOWUP_HOURS.length - 1].slice(0, 2))
+        ? 'a follow-up day after today (no hours are left today, choose Tomorrow)'
+        : 'a time for the follow-up later today';
+    }
     return null;
   }
 
@@ -970,7 +1011,8 @@
         <p class="lede"><span class="date">${fmtLong(d.today)}</span>${summary}</p>
         <p class="pad small muted">${did} This week: ${plural(w.visits, 'visit')}, ${plural(w.calls, 'call')}, ${plural(w.new_leads, 'new shop')}. <a href="#/reports">Reports</a></p>
         ${team}
-        ${nLate ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${nLate}</span></h2>${ledger(d.overdue)}` : ''}
+        ${nLate ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${nLate}</span></h2>
+          <p class="pad small muted overdue-note">Tap one to write what happened and set the next follow-up.</p>${ledger(d.overdue, { update: true })}` : ''}
         <h2 class="section-head is-today"><span>Today</span><span class="count">${nToday}</span></h2>
         ${nToday ? ledger(d.due_today) : html`<p class="empty">Nothing due today. <a href="#/leads/new">Add a new visit</a></p>`}
         <h2 class="section-head"><span>Tomorrow, ${fmtShort(d.tomorrow)}</span><span class="count">${nTom}</span></h2>
@@ -978,10 +1020,14 @@
         ${later}
         <h2 class="section-head"><span>Pipeline</span><a href="#/leads">All leads</a></h2>
         <p class="pad small muted">${movesLine(d.moves_week)}</p>
-        <ul class="pipe">${STAGES.map((st) => {
-          const v = PRICED.includes(st) && d.pipeline_value ? d.pipeline_value[st] : 0;
-          return html`<li><a class="pipe-step s-${st}" href="#/leads?status=${st}"><span class="n">${d.pipeline[st] || 0}</span><span class="l">${LABEL.status[st]}</span>${v ? html`<span class="v">${rupeesShort(v)}</span>` : ''}</a></li>`;
-        })}</ul>
+        <ul class="pipe groups">
+          <li><a class="pipe-step s-all" href="#/leads"><span class="n">${STAGES.reduce((a, st) => a + (d.pipeline[st] || 0), 0)}</span><span class="l">All leads visited</span></a></li>
+          ${GROUPS.map(([key, label, stages, sub]) => {
+            const n = stages.reduce((a, st) => a + (d.pipeline[st] || 0), 0);
+            const v = key === 'dropped' ? 0 : stages.filter((st) => PRICED.includes(st)).reduce((a, st) => a + ((d.pipeline_value || {})[st] || 0), 0);
+            return html`<li><a class="pipe-step s-${key}" href="#/leads?status=${key}"><span class="n">${n}</span><span class="l">${label}</span>${sub ? html`<span class="sub">${sub}</span>` : ''}${v ? html`<span class="v">${rupeesShort(v)}</span>` : ''}</a></li>`;
+          })}
+        </ul>
         ${d.lost_reasons && d.lost_reasons.length ? html`
           <h2 class="section-head"><span>Why they said no</span><a href="#/leads?status=not_interested">See leads</a></h2>
           <ul class="reasons">${d.lost_reasons.map((r) => html`<li><span>${r.reason}</span><span class="count">${r.n}</span></li>`)}</ul>` : ''}`,
@@ -1037,7 +1083,7 @@
           </select></label>
         </form>
         <div class="stage-tabs" role="group" aria-label="Stage">
-          ${[['', 'All'], ...STAGES.map((st) => [st, LABEL.status[st]])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
+          ${[['', 'All'], ...GROUPS.map((g) => [g[0], g[1]]), ...(STAGES.includes(f.status) ? [[f.status, LABEL.status[f.status]]] : [])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
         </div>
         <div class="chips" role="group" aria-label="Follow-up">
           ${dueChips.map(([v, l]) => html`<button type="button" class="chip" data-due="${v}" aria-pressed="${f.due === v}">${l}</button>`)}
@@ -1053,7 +1099,8 @@
       const box = qs('#leads-results');
       const counts = data.stage_counts || {};
       const all = Object.values(counts).reduce((a, n) => a + n, 0);
-      qsa('[data-count]').forEach((el) => { el.textContent = el.dataset.count ? counts[el.dataset.count] || 0 : all; });
+      const countOf = (k) => (groupStages(k) || [k]).reduce((a, st) => a + (counts[st] || 0), 0);
+      qsa('[data-count]').forEach((el) => { el.textContent = el.dataset.count ? countOf(el.dataset.count) : all; });
       const filtered = f.q || f.status || f.city || f.area || f.due;
       box.innerHTML = toHtml(html`
         <p class="pad small muted">${plural(data.total, 'lead')}</p>
@@ -1156,7 +1203,7 @@
       ? html`<ol class="timeline">${interactions.map((i) => html`<li class="k-${i.kind}">
           <div class="t-head">${i.kind === 'note' && moved(i) ? `Moved to ${LABEL.status[i.status_after]}` : LABEL.kind[i.kind]}${i.met_with ? ` with ${i.met_name || LABEL.met[i.met_with].toLowerCase()}${i.met_name ? ` (${LABEL.met[i.met_with].toLowerCase()})` : ''}` : ''}</div>
           ${moved(i) ? html`<div class="t-move">${i.status_from ? html`${badge({ status: i.status_from }, { age: false })}<span class="arrow" aria-label="to">→</span>` : ''}${badge({ status: i.status_after }, { age: false })}${i.lost_reason ? html`<span class="small">${i.lost_reason}</span>` : ''}</div>` : ''}
-          <div class="t-meta">${fmtShort(i.date)}${isAdmin() || i.user_id !== state.user.id ? `, by ${i.user_name}` : ''}${i.quote_amount ? ` – ${rupees(i.quote_amount)}` : ''}${i.latitude != null ? ' – location saved' : ''}</div>
+          <div class="t-meta">${fmtShort(i.date)}${isAdmin() || i.user_id !== state.user.id ? `, by ${i.user_name}` : ''}${i.demo ? ` – ${DEMO_LABEL[i.demo]}` : ''}${i.quote_amount ? ` – ${rupees(i.quote_amount)}` : ''}${i.latitude != null ? ' – location saved' : ''}</div>
           ${i.comment ? html`<p class="t-body">${i.comment}</p>` : ''}
           ${i.kind !== 'note' && i.next_followup_date ? html`<div class="t-next">Next: ${LABEL.kind[i.next_followup_type].toLowerCase()} on ${fmtShort(i.next_followup_date)}${i.next_followup_time ? ` at ${fmtTime(i.next_followup_time)}` : ''}${i.next_followup_note ? ` – ${i.next_followup_note}` : ''}</div>` : ''}
         </li>`)}</ol>`
@@ -1252,6 +1299,12 @@
       });
     });
 
+    // Opened from "Not done yet? Change the date": open the date picker once.
+    if (params && params.get('reschedule')) {
+      params.delete('reschedule');
+      history.replaceState(null, '', `#/leads/${id}`);
+      setTimeout(() => { const b = qs('#reschedule'); if (b) { b.click(); b.scrollIntoView({ block: 'center' }); } }, 0);
+    }
     on('#reschedule', 'click', () => {
       const wrap = qs('#reschedule-wrap');
       if (wrap.firstChild) { wrap.innerHTML = ''; return; }
@@ -1350,7 +1403,7 @@
       <legend>Area</legend>
       ${cityLocked
         ? html`<p class="field city-line"><span class="label">City</span>${state.user.city} <span class="small muted">(set by your admin)</span></p>`
-        : field('City', html`<input class="input" name="city" list="dl-cities" maxlength="80" required autocomplete="off" value="${startCity}">`, { required: true })}
+        : field('City', citySelect(startCity), { required: true, hint: (m.cities || []).length ? '' : 'Add your cities on Team, under Cities.' })}
       ${field('Main area', html`<input class="input" name="area" list="dl-areas" maxlength="120" required autocomplete="off" placeholder="e.g. Powai, Thane, Mulund" value="${editing ? l.area || '' : carried}">`, { required: true, hint: carried ? 'Same as your last lead. Change it if you have moved to another area.' : '' })}
       ${field('Sub-area or road', html`<input class="input" name="sub_area" list="dl-subareas" maxlength="150" required autocomplete="off" placeholder="e.g. Hiranandani Gardens, LBS Road" value="${l.sub_area || ''}">`, { required: true })}
       ${field('Shop no., building or landmark', html`<input class="input" name="address" maxlength="300" autocomplete="off" value="${l.address || ''}">`)}
@@ -1360,7 +1413,8 @@
     const met = editing
       ? ''
       : html`<fieldset class="fieldset"><legend>Whom did you meet? <span class="req" aria-hidden="true">*</span></legend>
-          <div class="field">${seg('met_with', MET_OPTIONS, '')}</div></fieldset>`;
+          <div class="field">${seg('met_with', MET_OPTIONS, '')}</div>
+          <div class="field"><span class="label">Demo</span>${seg('demo', DEMO_OPTIONS, '')}</div></fieldset>`;
 
     const contacts = html`<fieldset class="fieldset">
       <legend>Contact numbers</legend>
@@ -1390,7 +1444,6 @@
       tab: editing ? 'leads' : 'add',
       body: html`
         <form class="form" id="lead-form" novalidate>
-          <datalist id="dl-cities">${(m.cities || []).map((t) => html`<option value="${t}">`)}</datalist>
           <datalist id="dl-areas"></datalist>
           <datalist id="dl-subareas"></datalist>
           <datalist id="dl-other-types">${(m.other_types || []).map((t) => html`<option value="${t}">`)}</datalist>
@@ -1418,7 +1471,7 @@
     syncAreas();
     syncSubAreas();
     syncOther();
-    if (!cityLocked) el.city.addEventListener('input', syncAreas);
+    if (!cityLocked) el.city.addEventListener('change', syncAreas);
     el.area.addEventListener('input', syncSubAreas);
     form.addEventListener('change', () => { syncOther(); syncSubAreas(); });
     on('input[name="type_choice"]', 'change', (e) => { if (e.target.value === 'Other') el.type_other.focus(); });
@@ -1509,6 +1562,7 @@
           if (d.owner_id) lead.owner_id = Number(d.owner_id);
           lead.visit = {
             kind: d.kind,
+            demo: d.demo || null,
             ...(isAdmin() && d.visit_date ? { date: d.visit_date } : {}),
             met_with: d.met_with,
             met_name: d[`${d.met_with}_name`] || null,
@@ -1546,6 +1600,16 @@
     const { lead: l } = await api('GET', `/leads/${id}`);
     if (token !== state.navToken) return;
     const kind = params.get('kind') === 'call' ? 'call' : 'visit';
+    // Opened from an overdue or today's follow-up: say what was planned.
+    const due = l.next_followup_date && l.next_followup_date <= today() ? l.next_followup_date : null;
+    const dueBox = due
+      ? html`<div class="${due < today() ? 'error-box' : 'warn-box'} due-box">
+          <strong>${due < today() ? `Follow-up was due ${fmtLong(due)}` : 'Follow-up due today'}</strong><br>
+          ${LABEL.kind[l.next_followup_type || 'visit']}${l.next_followup_time ? ` at ${fmtTime(l.next_followup_time)}` : ''}${l.next_followup_note ? `: ${l.next_followup_note}` : ''}.
+          <span class="due-help">Write what happened below. It goes into the history and sets the next follow-up.</span>
+          <span class="due-links"><a href="#/leads/${l.id}">See the lead</a><a href="#/leads/${l.id}?reschedule=1">Not done yet? Change the date</a></span>
+        </div>`
+      : '';
 
     shell({
       title: l.business_name,
@@ -1553,6 +1617,7 @@
       tab: 'leads',
       body: html`
         <form class="form" id="log-form" novalidate>
+          ${dueBox}
           <fieldset class="fieldset">
             <legend>What happened</legend>
             <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], kind)}</div>
@@ -1560,6 +1625,7 @@
             <p class="warn-box older-note" hidden>Older than the last visit or call (${l.last_contact_date ? fmtLong(l.last_contact_date) : ''}). It goes into the history on its date. The stage and the next follow-up stay as they are.</p>
             <div class="field"><span class="label">Whom did you meet?</span>${seg('met_with', MET_OPTIONS, '')}</div>
             ${field('Their name', html`<input class="input" name="met_name" maxlength="100">`)}
+            <div class="field"><span class="label">Demo</span>${seg('demo', DEMO_OPTIONS, '')}</div>
             ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required></textarea>`, { required: true })}
             <div data-now-only>
               <div class="field"><span class="label">Stage</span>${seg('status', STAGES.map((st) => [st, LABEL.status[st]]), l.status)}</div>
@@ -1622,6 +1688,7 @@
           date: d.date,
           met_with: d.met_with || null,
           met_name: d.met_name,
+          demo: d.demo || null,
           comment: d.comment,
           latitude: d.kind === 'visit' && !older ? d.latitude || null : null,
           longitude: d.kind === 'visit' && !older ? d.longitude || null : null,
@@ -1674,7 +1741,7 @@
             </a>`;
           })}
         </div>
-        ${!selected && d.overdue.length ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${d.overdue.length}</span></h2>${ledger(d.overdue)}` : ''}
+        ${!selected && d.overdue.length ? html`<h2 class="section-head is-late"><span>Overdue</span><span class="count">${d.overdue.length}</span></h2>${ledger(d.overdue, { update: true })}` : ''}
         ${withItems.length
           ? withItems.map((x) => html`<h2 class="section-head ${x.date === t ? 'is-today' : ''}"><span>${dayLabel(x.date)}</span><span class="count">${x.items.length}</span></h2>${ledger(x.items)}`)
           : html`<p class="empty">${selected ? `Nothing planned for ${fmtLong(selected)}.` : total ? '' : 'No follow-ups in these two weeks.'}</p>`}
@@ -1693,7 +1760,6 @@
     const { users } = await api('GET', '/users');
     if (token !== state.navToken) return;
     const active = users.filter((u) => u.active);
-    const cities = [...new Set([...(state.meta.cities || []), ...users.map((u) => u.city).filter(Boolean)])].sort();
     const genPw = () => {
       const a = new Uint8Array(10);
       crypto.getRandomValues(a);
@@ -1742,7 +1808,7 @@
             <div class="field"><span class="label">Access</span>${seg('role', [['sales', 'Salesperson: sees only their own leads'], ['admin', 'Admin: sees everyone']], 'sales')}</div>
             ${field('Mobile number', html`<input class="input input-mid" type="tel" name="mobile" maxlength="20" autocomplete="off" placeholder="98765 43210">`, { required: true, hint: 'They log in with this number. It must be theirs alone.' })}
             <div data-for-role="sales">
-              ${field('City they work in', html`<input class="input" name="city" list="dl-team-cities" maxlength="80" autocomplete="off" placeholder="e.g. Mumbai">`, { required: true, hint: 'Every lead they add goes under this city. They only type the area.' })}
+              ${field('City they work in', citySelect(''), { required: true, hint: 'Every lead they add goes under this city. They only type the area. Cities come from the list below.' })}
               ${field('PIN', html`<input class="input input-short pin-input" name="pin" inputmode="numeric" maxlength="6" value="${genPin()}" autocomplete="off">`, { required: true, hint: '6 digits. You can send it to them on WhatsApp after adding. They can change it from the Me page.' })}
             </div>
             <div data-for-role="admin" hidden>
@@ -1751,7 +1817,14 @@
             </div>
             <div class="field"><button class="btn" type="submit">Add person</button></div>
           </form>
-          <datalist id="dl-team-cities">${cities.map((c) => html`<option value="${c}">`)}</datalist>
+        </div></details>
+        <details class="panel" id="cities-panel" ${new Raw((state.meta.cities || []).length ? '' : 'open')}><summary>Cities (${(state.meta.cities || []).length})</summary><div class="inner">
+          <p class="small">The cities your team works in. Salespeople never type a city: their leads go under the city you give them. Anywhere a city is chosen, it comes from this list.</p>
+          ${(state.meta.cities || []).length ? html`<ul class="city-list">${state.meta.cities.map((c) => html`<li><span>${c}</span><button class="linkish" type="button" data-del-city="${c}">Remove</button></li>`)}</ul>` : html`<p class="small muted">No cities yet.</p>`}
+          <form id="add-city" class="field" novalidate>
+            <span class="label">Add a city</span>
+            <div class="row-2"><input class="input" name="city_name" maxlength="80" autocomplete="off" placeholder="e.g. Mumbai"><button class="btn secondary" type="submit">Add city</button></div>
+          </form>
         </div></details>
         <h2 class="section-head"><span>People</span><span class="count">${active.length} active</span></h2>
         <ul class="ledger">
@@ -1767,7 +1840,7 @@
               </summary>
               <form class="field" data-city-for="${u.id}">
                 <span class="label">City${u.role === 'admin' ? ' (optional for admins)' : ''}</span>
-                <div class="row-2"><input class="input" name="city" list="dl-team-cities" maxlength="80" autocomplete="off" value="${u.city || ''}" placeholder="e.g. Mumbai"><button class="btn secondary" type="submit">Save city</button></div>
+                <div class="row-2">${citySelect(u.city || '')}<button class="btn secondary" type="submit">Save city</button></div>
                 <span class="hint">Their new leads go under this city. Leads they already added keep their old city.</span>
               </form>
               <form class="field" data-mobile-for="${u.id}">
@@ -1802,6 +1875,28 @@
     });
 
     const refreshMeta = async () => { state.meta = await api('GET', '/meta'); };
+    const saveCityList = async (list, done) => {
+      try {
+        await api('PUT', '/cities', { cities: list });
+        await refreshMeta();
+        toast(done);
+        await viewTeam();
+        const panel = qs('#cities-panel');
+        if (panel) panel.open = true;
+      } catch (err) { toast(err.message); }
+    };
+    on('[data-del-city]', 'click', (e) => {
+      const c = e.currentTarget.dataset.delCity;
+      if (!confirm(`Take ${c} off the city list? Leads already in ${c} keep it.`)) return;
+      saveCityList(state.meta.cities.filter((x) => x !== c), `${c} taken off the list`);
+    });
+    on('#add-city', 'submit', (e) => {
+      e.preventDefault();
+      const v = e.target.elements.city_name.value.trim();
+      if (!v) return toast('Type the city name.');
+      if (state.meta.cities.some((x) => x.toLowerCase() === v.toLowerCase())) return toast(`${v} is already on the list.`);
+      saveCityList([...state.meta.cities, v], `${v} added`);
+    });
 
     const addForm = qs('#add-user');
     if (addForm) {

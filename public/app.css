@@ -444,6 +444,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .call-btn:hover { background: var(--call-deep); }
 .call-btn.wa { background: var(--won-wash); color: var(--call-deep); }
 .call-btn.wa:hover { background: #ceead6; }
+.row-btns { display: flex; gap: 8px; align-items: center; }
 
 .btn-row { display: flex; flex-wrap: wrap; gap: 10px; }
 .btn-row > .btn { flex: 1 1 140px; }
@@ -659,6 +660,13 @@ select.input {
   font-size: .95rem;
 }
 
+.due-box { margin: 12px 16px 4px; line-height: 1.45; }
+.due-box .due-help { display: block; margin-top: 6px; font-size: .92rem; color: var(--text); }
+.due-box .due-links { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; }
+.overdue-note { margin: 0; padding: 0 16px 12px; color: var(--muted); font-size: .9rem; }
+.city-list { list-style: none; margin: 8px 0 14px; padding: 0; border-top: 1px solid var(--rule); }
+.city-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+
 .geo { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
 
 /* ---------- lead detail ---------- */
@@ -681,6 +689,10 @@ select.input {
 .s-converted { --c: #137333; --w: #e6f4ea; }
 .s-onboarded { --c: #0d652d; --w: #ceead6; }
 .s-not_interested { --c: #c5221f; --w: #fce8e6; }
+/* The groups on Home and on the Leads tabs. */
+.s-follow_up { --c: #1967d2; --w: #e8f0fe; }
+.s-won { --c: #137333; --w: #e6f4ea; }
+.s-dropped { --c: #c5221f; --w: #fce8e6; }
 
 .pill {
   display: inline-flex;
@@ -844,6 +856,18 @@ select.input {
   .pipe { grid-template-columns: repeat(6, 1fr) 1.2fr; border: 1px solid var(--rule); border-radius: var(--radius); }
   .pipe li:last-child { grid-column: auto; }
   .pipe li:last-child .pipe-step { flex-direction: column; gap: 2px; border-left-width: 1px; border-top-width: 4px; }
+}
+/* Grouped pipeline: everyone visited on top, then where they are now. */
+.pipe.groups { grid-template-columns: 1fr 1fr; }
+.pipe.groups li:first-child { grid-column: 1 / -1; }
+.pipe.groups li:first-child .pipe-step { flex-direction: row; align-items: baseline; gap: 10px; min-height: 0; border-top-width: 1px; border-left: 4px solid var(--c); }
+.pipe.groups li:last-child { grid-column: auto; }
+.pipe.groups li:last-child .pipe-step { flex-direction: column; gap: 2px; min-height: 64px; border-left-width: 1px; border-top-width: 4px; }
+.pipe-step .sub { font-size: .78rem; line-height: 1.25; color: var(--muted); }
+@media (min-width: 900px) {
+  .pipe.groups { grid-template-columns: 1.2fr repeat(4, 1fr); }
+  .pipe.groups li:first-child { grid-column: auto; }
+  .pipe.groups li:first-child .pipe-step { flex-direction: column; gap: 2px; min-height: 64px; border-left-width: 1px; border-top-width: 4px; }
 }
 
 /* ---------- lead form bits ---------- */

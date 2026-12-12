@@ -315,6 +315,11 @@ const MIGRATIONS = [
     PRIMARY KEY (user_id, key)
   );
   `,
+
+  // v11: whether a demo was given on a visit or call ('done' or 'not_done'; empty if not said).
+  `
+  ALTER TABLE interactions ADD COLUMN demo TEXT;
+  `,
 ];
 
 function openDb(file) {

@@ -45,6 +45,14 @@ const STATUS_LABELS = {
 };
 // Finished stages: nothing more to follow up.
 const DONE_STATUSES = ['onboarded', 'not_interested'];
+// The pipeline in plain groups, as Home and the Leads list show it. The 7 stages stay on each lead.
+const STAGE_GROUPS = {
+  follow_up: ['visited', 'interested', 'quotation_sent'],
+  closing: ['closing'],
+  won: ['converted', 'onboarded'],
+  dropped: ['not_interested'],
+};
+const DEMO = ['done', 'not_done'];
 const WON_SQL = `('converted', 'onboarded')`;
 const MET_WITH = ['owner', 'manager', 'staff', 'other'];
 const FOLLOWUP_TYPES = ['visit', 'call'];
@@ -212,10 +220,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     insertInteraction: db.prepare(`
       INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after,
         status_from, next_followup_date, next_followup_time, next_followup_type, next_followup_note,
-        quote_amount, lost_reason, latitude, longitude, created_at)
+        quote_amount, lost_reason, latitude, longitude, demo, created_at)
       VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after,
         @status_from, @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note,
-        @quote_amount, @lost_reason, @latitude, @longitude, @created_at)`),
+        @quote_amount, @lost_reason, @latitude, @longitude, @demo, @created_at)`),
   };
 
   const audit = createAudit(db);
@@ -282,6 +290,39 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       if (sa) changes.sub_area = sa.sub_area;
     }
     return changes;
+  }
+
+  /*
+   * The cities the team works in, fixed by the admin on Team. Saved in settings once the admin
+   * edits the list (an existing install starts with the cities already in use). Until then any
+   * city is accepted, as before.
+   */
+  const citiesInUse = () =>
+    db
+      .prepare(
+        `SELECT city AS v FROM (SELECT city FROM users WHERE city IS NOT NULL
+         UNION ALL SELECT city FROM leads WHERE city IS NOT NULL)
+         GROUP BY city COLLATE NOCASE ORDER BY COUNT(*) DESC, city`
+      )
+      .all()
+      .map((r) => r.v);
+  function savedCities() {
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'cities'").get();
+    return row ? JSON.parse(row.value) : null;
+  }
+  function saveCities(list) {
+    db.prepare(
+      "INSERT INTO settings (key, value) VALUES ('cities', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    ).run(JSON.stringify(list));
+  }
+  if (!savedCities() && citiesInUse().length) saveCities(citiesInUse());
+  // A city chosen by hand must be on the list; returns it spelled as on the list.
+  function listedCity(name) {
+    const list = savedCities();
+    if (!name || !list) return name;
+    const hit = list.find((c) => c.toLowerCase() === String(name).trim().toLowerCase());
+    if (!hit) throw new HttpError(400, `${name} is not on the city list. Add it on Team, under Cities, first.`);
+    return hit;
   }
 
   // A salesperson works in the city the admin gave them; their leads always use it.
@@ -404,6 +445,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     }
     const met_with = body.met_with || null;
     if (met_with && !MET_WITH.includes(met_with)) throw new HttpError(400, 'Unknown contact person.');
+    const demo = body.demo || null;
+    if (demo && !DEMO.includes(demo)) throw new HttpError(400, 'Demo is either done or not done.');
     const comment = str(body.comment, 2000);
     if (!comment) throw new HttpError(400, 'Write what they said.');
     let status_after = null;
@@ -418,6 +461,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       date,
       met_with,
       met_name: str(body.met_name, 100),
+      demo,
       comment,
       status_after,
       quote_amount: amount(body.quote_amount),
@@ -438,6 +482,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     q.insertInteraction.run({
       quote_amount: null,
       lost_reason: null,
+      demo: null,
       lead_id: lead.id,
       user_id: userId,
       created_at: U.nowIso(),
@@ -754,14 +799,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       .map((r) => r.v)
       .filter((t) => !BUSINESS_TYPES.includes(t));
     const cities = isAdmin
-      ? db
-          .prepare(
-            `SELECT city AS v FROM (SELECT city FROM users WHERE city IS NOT NULL
-             UNION ALL SELECT city FROM leads WHERE city IS NOT NULL)
-             GROUP BY city COLLATE NOCASE ORDER BY COUNT(*) DESC`
-          )
-          .all()
-          .map((r) => r.v)
+      ? savedCities() || citiesInUse()
       : [...new Set([myCity, ...db.prepare(`SELECT DISTINCT city AS v FROM leads l WHERE city IS NOT NULL AND ${scope.sql}`).all(...scope.params).map((r) => r.v)].filter(Boolean))];
     const last = db
       .prepare('SELECT city, area FROM leads WHERE created_by = ? AND area IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1')
@@ -783,6 +821,33 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
         .map((u) => ({ ...u, active: !!u.active }));
     }
     res.json(out);
+  });
+
+  // The admin fixes the list of cities. A city an active salesperson works in can't be taken off.
+  api.put('/cities', requireAdmin, (req, res) => {
+    const raw = Array.isArray(req.body?.cities) ? req.body.cities : null;
+    if (!raw) throw new HttpError(400, 'Send the list of cities.');
+    const list = [];
+    for (const c of raw) {
+      const name = clean(str(c, 80));
+      if (name && !list.some((x) => x.toLowerCase() === name.toLowerCase())) list.push(name);
+    }
+    if (list.length > 100) throw new HttpError(400, 'Keep the list to 100 cities.');
+    const before = savedCities() || citiesInUse();
+    const lc = (x) => x.toLowerCase();
+    const removed = before.filter((c) => !list.some((x) => lc(x) === lc(c)));
+    for (const c of removed) {
+      const who = db
+        .prepare("SELECT name FROM users WHERE active = 1 AND role = 'sales' AND city = ? COLLATE NOCASE ORDER BY name")
+        .all(c)
+        .map((u) => u.name);
+      if (who.length) throw new HttpError(400, `${who.join(', ')} ${who.length === 1 ? 'works' : 'work'} in ${c}. Give them another city first.`);
+    }
+    const added = list.filter((c) => !before.some((x) => lc(x) === lc(c)));
+    saveCities(list);
+    const said = [added.length ? `added ${added.join(', ')}` : '', removed.length ? `removed ${removed.join(', ')}` : ''].filter(Boolean);
+    if (said.length) audit(req.user.id, 'cities', `Changed the city list: ${said.join('; ')}`);
+    res.json({ cities: list });
   });
 
   // =========================================================
@@ -848,6 +913,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (STATUSES.includes(req.query.status)) {
       where.push('l.status = ?');
       params.push(req.query.status);
+    } else if (STAGE_GROUPS[req.query.status]) {
+      const g = STAGE_GROUPS[req.query.status];
+      where.push(`l.status IN (${g.map(() => '?').join(', ')})`);
+      params.push(...g);
     } else if (req.query.status === 'open') {
       where.push(`l.status NOT IN ('onboarded', 'not_interested')`);
     }
@@ -907,7 +976,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     requireOnePhone(lead);
     let ownerId = req.user.id;
     if (req.user.role === 'admin' && body.owner_id) ownerId = activeUserOr400(body.owner_id).id;
-    lead.city = cityFor(req, ownerId, lead.city);
+    lead.city = cityFor(req, ownerId, req.user.role === 'admin' ? listedCity(lead.city) : lead.city);
     snapPlace(lead);
     const visit = body.visit ? parseInteraction(body.visit, today) : null;
     if (visit) {
@@ -958,6 +1027,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       changes.owner_id = activeUserOr400(body.owner_id).id;
     }
     if (req.user.role !== 'admin' && req.user.city) delete changes.city;
+    if (changes.city && String(changes.city).toLowerCase() !== String(lead.city || '').toLowerCase()) {
+      changes.city = listedCity(changes.city);
+    }
     if (changes.area && changes.city === undefined) changes.city = lead.city;
     snapPlace(changes);
     if (changes.city === lead.city && body.city === undefined) delete changes.city;
@@ -1260,7 +1332,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       }
       if (q.userByUsername.get(username)) throw new HttpError(400, 'That username is taken.');
     }
-    const city = snapPlace({ city: clean(str(b.city, 80)) }).city;
+    const city = snapPlace({ city: listedCity(clean(str(b.city, 80))) }).city;
     let mobile;
     let passwordHash;
     let pinHash = null;
@@ -1313,7 +1385,9 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       changes.pin_hash = null;
     }
     if (b.city !== undefined) {
-      changes.city = snapPlace({ city: clean(str(b.city, 80)) }).city;
+      const named = clean(str(b.city, 80));
+      const same = named && String(named).toLowerCase() === String(user.city || '').toLowerCase();
+      changes.city = snapPlace({ city: same ? named : listedCity(named) }).city;
       if (!changes.city && role === 'sales') throw new HttpError(400, 'A salesperson needs a city.');
     }
     if (b.active !== undefined) changes.active = b.active ? 1 : 0;
@@ -1477,7 +1551,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const scope = leadScope(req);
     const visits = db
       .prepare(
-        `SELECT i.date, i.kind, l.business_name, l.city, l.area, i.met_with, i.met_name, i.comment,
+        `SELECT i.date, i.kind, l.business_name, l.city, l.area, i.met_with, i.met_name, i.demo, i.comment,
            i.status_after, i.next_followup_date, i.next_followup_type, u.name AS by_name, i.lead_id
          FROM interactions i JOIN leads l ON l.id = i.lead_id JOIN users u ON u.id = i.user_id
          WHERE ${scope.sql} ORDER BY i.date, i.id`
@@ -1499,6 +1573,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
           { header: 'Area', type: 'text', width: 16 },
           { header: 'Met', type: 'text', width: 10 },
           { header: 'Name of person met', type: 'text', width: 18 },
+          { header: 'Demo', type: 'text', width: 10 },
           { header: 'Comment', type: 'text', width: 50 },
           { header: 'Stage after', type: 'text', width: 16 },
           { header: 'Next follow-up', type: 'date', width: 13 },
@@ -1514,6 +1589,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
           v.area,
           MET_LABELS[v.met_with] || v.met_with,
           v.met_name,
+          v.demo === 'done' ? 'Done' : v.demo === 'not_done' ? 'Not done' : null,
           v.comment,
           STATUS_LABELS[v.status_after] || v.status_after,
           v.next_followup_date,
