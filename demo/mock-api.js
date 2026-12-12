@@ -101,7 +101,7 @@
   const STATUSES = ['interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
   const LABELS = {
     interested: 'In follow-up', quotation_sent: 'Quotation sent', closing: 'Closing',
-    converted: 'Converted', onboarded: 'Onboarded', not_interested: 'Not interested',
+    converted: 'Setup', onboarded: 'Converted', not_interested: 'Not interested',
   };
   const stageKey = (v) => (v === 'visited' ? 'interested' : v);
   const DONE = ['onboarded', 'not_interested'];
@@ -114,15 +114,65 @@
   const LOST_REASONS = ['Price too high', 'Using another provider', 'Happy with manual / register', 'Too small', 'Not needed now', 'Owner not interested', 'No response'];
   const COLD_DAYS = 30;
   const COLD_STAGES = ['interested', 'quotation_sent', 'closing'];
+  // What the customer said, cooled by time (as in src/util.js): Ready to buy is Hot for 7 days, then
+  // Warm for 21; Interested is Warm for 21; Maybe later is Cold. Only open stages before Setup.
+  const INTEREST = ['ready', 'interested', 'maybe'];
+  const SAID = { ready: 'Ready to buy', interested: 'Interested', maybe: 'Maybe later' };
+  const HOT_DAYS = 7;
+  const WARM_DAYS = 21;
+  const TEMP_STAGES = ['interested', 'quotation_sent', 'closing'];
+  const daysBetween = (from, to) => {
+    const u = (d) => Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10));
+    return Math.round((u(to) - u(from)) / 864e5);
+  };
+  function temperature(l, t) {
+    if (!l || !l.interest || !l.interest_date || !TEMP_STAGES.includes(l.status)) return null;
+    const age = daysBetween(l.interest_date, t);
+    if (l.interest === 'ready') return age < HOT_DAYS ? 'hot' : age < HOT_DAYS + WARM_DAYS ? 'warm' : 'cold';
+    if (l.interest === 'interested') return age < WARM_DAYS ? 'warm' : 'cold';
+    return 'cold';
+  }
+  function badgeEnds(l, t) {
+    const temp = temperature(l, t);
+    if (temp === 'hot') return addDays(l.interest_date, HOT_DAYS - 1);
+    if (temp === 'warm') return addDays(l.interest_date, (l.interest === 'ready' ? HOT_DAYS : 0) + WARM_DAYS - 1);
+    return null;
+  }
+  // Setup first, then Hot, then Warm (Home, Plan and "Hottest first").
+  const rank = (l, t) => (l.status === 'converted' ? 0 : { hot: 1, warm: 2 }[temperature(l, t)] || 3);
   function amount(v) {
     if (v === null || v === undefined || v === '') return null;
     const n = Number(String(v).replace(/[₹,\s]/g, ''));
-    if (!Number.isInteger(n) || n < 1 || n > 100000000) throw new E(400, 'Quotation amount must be whole rupees, like 45000.');
+    if (!Number.isInteger(n) || n < 1 || n > 100000000) throw new E(400, 'Amount must be whole rupees, like 45000.');
     return n;
   }
+  const AMOUNT_NEEDED = { quotation_sent: 'Enter the quotation amount.', converted: 'Enter the agreed amount.', onboarded: 'Enter the final amount.' };
   function checkStage(status, f, lead = {}) {
-    if (status === 'quotation_sent' && !(f.quote_amount || lead.quote_amount)) throw new E(400, 'Enter the quotation amount.');
+    if (AMOUNT_NEEDED[status] && !(f.quote_amount || lead.quote_amount)) throw new E(400, AMOUNT_NEEDED[status]);
     if (status === 'not_interested' && !(f.lost_reason || lead.lost_reason)) throw new E(400, 'Choose why they are not interested.');
+  }
+  // A Hot lead is followed up while still Hot, a Warm one while still Warm; Cold has no limit.
+  function checkWindow(l, date, t, { reschedule = false } = {}) {
+    const end = badgeEnds(l, t);
+    if (!end || !date || date <= end) return;
+    const hot = temperature(l, t) === 'hot';
+    const other = hot ? 'Interested' : 'Maybe later';
+    throw new E(400, `A ${hot ? 'Hot' : 'Warm'} lead needs a follow-up by ${pretty(end)}. Pick a nearer date, or ${reschedule ? `change what they said to ${other}.` : `choose ${other}.`}`);
+  }
+  // What the customer said is required before Setup; every open lead needs its next date.
+  function checkNextStep(l, a, t) {
+    if (a.kind === 'note') return;
+    const status = a.status_after || l.status;
+    if (!TEMP_STAGES.includes(status)) a.interest = null;
+    else if (!a.interest) throw new E(400, 'Choose what the customer said: Ready to buy, Interested or Maybe later.');
+    if (DONE.includes(status)) return;
+    if (status === 'converted') {
+      if (!a.next_followup_date) throw new E(400, 'Pick the setup date.');
+      if (!a.next_followup_time) throw new E(400, 'Pick the setup time.');
+      return;
+    }
+    if (!a.next_followup_date) throw new E(400, 'Pick the next follow-up date.');
+    checkWindow({ status, interest: a.interest, interest_date: a.date }, a.next_followup_date, t);
   }
   const clean = (v) => (v ? v.replace(/\s+/g, ' ') : v);
   const same = (a, b) => (a || '').toLowerCase() === (b || '').toLowerCase();
@@ -162,7 +212,7 @@
       area: null, sub_area: null, address: null, latitude: null, longitude: null, owner_name: null, owner_mobile: null,
       manager_name: null, manager_mobile: null, staff_name: null, staff_mobile: null, business_mobile: null,
       next_followup_date: null, next_followup_time: null, next_followup_type: null, next_followup_note: null,
-      quote_amount: null, lost_reason: null, stage_since: null, last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
+      quote_amount: null, lost_reason: null, interest: null, interest_date: null, stage_since: null, last_contact_date: null, created_by: null, created_date: today(), created_at: now, updated_at: now,
       ...v,
       stage_since: v.stage_since || v.created_date || today(),
     };
@@ -187,6 +237,9 @@
       const owner = ids[s.by];
       const first = s.visits[0];
       const last = s.visits[s.visits.length - 1];
+      const met = s.visits.filter((v) => v.kind !== 'note');
+      const lastMet = met[met.length - 1];
+      const said = s.visits.filter((v) => v.answer).pop();
       const pair = (k) => (s[k] ? { [`${k}_name`]: s[k][0], [`${k}_mobile`]: s[k][1] } : {});
       // Walk the visits to find each one's previous stage and when the current stage began.
       let cur = first.status;
@@ -200,9 +253,10 @@
         owner_id: owner, business_name: s.name, business_type: s.type, outlets: s.outlets || null, status: cur,
         city: cityOf[s.by], area: s.area, sub_area: s.sub_area, address: s.address || null,
         ...pair('owner'), ...pair('manager'), ...pair('staff'), business_mobile: s.business || null,
-        ...fu(last), last_contact_date: addDays(t, last.ago), created_by: owner, created_date: addDays(t, first.ago),
+        ...fu(last), last_contact_date: addDays(t, lastMet.ago), created_by: owner, created_date: addDays(t, first.ago),
         quote_amount: s.visits.reduce((a, v) => v.amount || a, null),
-        lost_reason: cur === 'not_interested' ? last.reason || null : null,
+        lost_reason: cur === 'not_interested' ? lastMet.reason || null : null,
+        interest: said ? said.answer : null, interest_date: said ? addDays(t, said.ago) : null,
         stage_since: addDays(t, since),
       });
       db.leads.push(l);
@@ -210,7 +264,7 @@
         db.acts.push({
           id: ++db.n.a, lead_id: l.id, user_id: owner, kind: v.kind, date: addDays(t, v.ago), met_with: v.met,
           met_name: s[v.met] ? s[v.met][0] : null, demo: v.demo || (v.kind === 'visit' ? 'not_done' : null), comment: v.said, status_after: v.status || null, status_from: from[i], ...fu(v),
-          quote_amount: v.amount || null, lost_reason: v.reason || null,
+          quote_amount: v.amount || null, lost_reason: v.reason || null, interest: v.answer || null,
           latitude: null, longitude: null, created_at: nowIso(),
         });
       });
@@ -297,6 +351,8 @@
     }
   }
   // Date, then time (no time last), then visits before calls, then name.
+  // Lists of follow-ups: Setup first, then Hot, then Warm, then by date and time (as src/app.js).
+  const rankSort = (t) => (a, b) => rank(a, t) - rank(b, t) || fuSort(a, b);
   const fuSort = (a, b) => {
     if (a.next_followup_date !== b.next_followup_date) return a.next_followup_date < b.next_followup_date ? -1 : 1;
     const ta = a.next_followup_time;
@@ -406,7 +462,9 @@
     if (b.status && !STATUSES.includes(b.status)) throw new E(400, 'Unknown status.');
     if (b.demo && !DEMO.includes(b.demo)) throw new E(400, 'Demo is either done or not done.');
     if (kind === 'visit' && !b.demo) throw new E(400, 'Choose Demo done or Demo not done for this visit.');
+    if (b.interest && !INTEREST.includes(b.interest)) throw new E(400, 'Choose Ready to buy, Interested or Maybe later.');
     return {
+      interest: b.interest || null,
       kind, date, met_with: b.met_with || null, met_name: str(b.met_name, 100), demo: b.demo || null, comment, status_after: b.status || null,
       quote_amount: amount(b.quote_amount), lost_reason: b.status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null,
       ...parseFu(b, t), latitude: b.latitude ? Number(b.latitude) : null, longitude: b.longitude ? Number(b.longitude) : null,
@@ -420,11 +478,12 @@
   function record(l, userId, a) {
     const old = olderVisit(l, a);
     if (old) {
-      db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), ...old, status_from: l.status });
+      db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), interest: null, ...old, status_from: l.status });
       l.updated_at = nowIso();
       return;
     }
-    db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), quote_amount: null, lost_reason: null, ...a, status_from: l.status });
+    db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: userId, created_at: nowIso(), quote_amount: null, lost_reason: null, interest: null, ...a, status_from: l.status });
+    if (a.interest) { l.interest = a.interest; l.interest_date = a.date; }
     if (a.status_after && a.status_after !== l.status) l.stage_since = a.date;
     if (a.quote_amount) l.quote_amount = a.quote_amount;
     if (a.status_after === 'not_interested') l.lost_reason = a.lost_reason || l.lost_reason;
@@ -631,12 +690,20 @@
     if (due === 'tomorrow') rows = rows.filter((l) => fd(l) === addDays(t, 1));
     if (due === 'week') rows = rows.filter((l) => fd(l) && fd(l) >= t && fd(l) <= addDays(t, 6));
     if (due === 'none') rows = rows.filter((l) => !fd(l));
-    // Counts for the stage tabs follow every filter except the stage itself.
-    const stageCounts = Object.fromEntries(STATUSES.map((x) => [x, rows.filter((l) => l.status === x).length]));
+    // Hot / Warm / Cold, or 'none' for leads before Setup that nobody has rated yet.
+    const temp = q.get('temp');
+    const tempOk = (l) => (['hot', 'warm', 'cold'].includes(temp) ? temperature(l, t) === temp
+      : temp === 'none' ? !temperature(l, t) && TEMP_STAGES.includes(l.status) : true);
     const st = q.get('status');
-    if (STATUSES.includes(stageKey(st))) rows = rows.filter((l) => l.status === stageKey(st));
-    else if (STAGE_GROUPS[st]) rows = rows.filter((l) => STAGE_GROUPS[st].includes(l.status));
-    else if (st === 'open') rows = rows.filter((l) => !DONE.includes(l.status));
+    const stageOk = STATUSES.includes(stageKey(st)) ? (l) => l.status === stageKey(st)
+      : STAGE_GROUPS[st] ? (l) => STAGE_GROUPS[st].includes(l.status)
+      : st === 'open' ? (l) => !DONE.includes(l.status) : () => true;
+    // Counts for the stage tabs follow every filter except the stage itself; the Hot / Warm / Cold
+    // counts, every filter except that one.
+    const stageCounts = Object.fromEntries(STATUSES.map((x) => [x, rows.filter((l) => tempOk(l) && l.status === x).length]));
+    const tempCounts = { hot: 0, warm: 0, cold: 0, none: 0 };
+    for (const l of rows) if (stageOk(l) && TEMP_STAGES.includes(l.status)) tempCounts[temperature(l, t) || 'none']++;
+    rows = rows.filter((l) => tempOk(l) && stageOk(l));
     const sorts = {
       recent: (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : b.id - a.id),
       followup: (a, b) => (!fd(a) && !fd(b) ? a.business_name.localeCompare(b.business_name) : !fd(a) ? 1 : !fd(b) ? -1 : fuSort(a, b)),
@@ -645,11 +712,14 @@
       name: (a, b) => a.business_name.localeCompare(b.business_name),
       stuck: (a, b) => (a.stage_since === b.stage_since ? a.business_name.localeCompare(b.business_name) : a.stage_since < b.stage_since ? -1 : 1),
       created: (a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id),
+      // Hottest first: Setup, Hot, Warm, Cold, then the rest; the freshest answer first within each.
+      hot: (a, b) => hotRank(a) - hotRank(b) || (b.interest_date || '').localeCompare(a.interest_date || '') || sorts.followup(a, b),
     };
+    const hotRank = (l) => (l.status === 'converted' ? 0 : { hot: 1, warm: 2, cold: 3 }[temperature(l, t)] || 4);
     rows = [...rows].sort(sorts[q.get('sort')] || sorts.recent);
     const limit = Math.min(Math.max(Number(q.get('limit')) || 50, 1), 200);
     const offset = Math.max(Number(q.get('offset')) || 0, 0);
-    return { total: rows.length, leads: rows.slice(offset, offset + limit).map(out), today: t, stage_counts: stageCounts };
+    return { total: rows.length, leads: rows.slice(offset, offset + limit).map(out), today: t, stage_counts: stageCounts, temp_counts: tempCounts };
   });
 
   route('GET', /^\/leads\/duplicates$/, (q) => {
@@ -671,8 +741,10 @@
     data.city = cityFor(u, owner, u.role === 'admin' ? listedCity(data.city) : data.city);
     snapPlace(data);
     const visit = b.visit ? parseAct(b.visit, t) : null;
-    if (visit) checkStage(visit.status_after, visit, data);
-    else checkStage(data.status, data);
+    if (visit) {
+      checkStage(visit.status_after, visit, data);
+      checkNextStep(data, visit, t);
+    } else checkStage(data.status, data);
     if (data.status !== 'not_interested') data.lost_reason = null;
     const addedOn = u.role === 'admin' && visit && visit.date < t ? visit.date : t;
     const l = blankLead({ ...data, owner_id: owner, created_by: u.id, created_date: addedOn, stage_since: addedOn });
@@ -726,8 +798,10 @@
     const u = me();
     const l = getLead(id);
     const parsed = parseAct(b, day());
-    const a = olderVisit(l, parsed) || parsed;
+    const old = olderVisit(l, parsed);
+    const a = old || parsed;
     checkStage(a.status_after, a, l);
+    if (!old) checkNextStep(l, a, day());
     if (a.status_after && a.status_after !== l.status) logStage(u, l, a.status_after);
     record(l, u.id, a);
     return { lead: out(l), interactions: history(l) };
@@ -745,26 +819,50 @@
     if (!comment) throw new E(400, 'Add a short note on why it is moving.');
     const extra = { quote_amount: amount(b.quote_amount), lost_reason: status === 'not_interested' ? clean(str(b.lost_reason, 200)) : null };
     checkStage(status, extra, l);
+    const t = day();
     const done = DONE.includes(status);
+    // A follow-up sent with the move replaces the lead's; Setup needs its date and time.
+    const given = b.next_followup_date ? parseFu(b, t) : null;
+    const keep = done ? parseFu({}, t) : {
+      next_followup_date: l.next_followup_date, next_followup_time: l.next_followup_time,
+      next_followup_type: l.next_followup_type, next_followup_note: l.next_followup_note,
+    };
+    const fu = given || keep;
+    if (status === 'converted') {
+      if (!given) throw new E(400, 'Pick the setup date.');
+      if (!given.next_followup_time) throw new E(400, 'Pick the setup time.');
+    } else if (!done) {
+      if (!fu.next_followup_date) throw new E(400, 'Pick the next follow-up date.');
+      if (given) checkWindow({ ...l, status }, given.next_followup_date, t);
+    }
     logStage(u, l, status);
-    record(l, u.id, {
-      kind: 'note', date: day(), met_with: null, met_name: null, comment, status_after: status, ...extra,
-      next_followup_date: done ? null : l.next_followup_date, next_followup_time: done ? null : l.next_followup_time,
-      next_followup_type: done ? null : l.next_followup_type, next_followup_note: done ? null : l.next_followup_note,
-      latitude: null, longitude: null,
-    });
+    record(l, u.id, { kind: 'note', date: t, met_with: null, met_name: null, comment, status_after: status, ...extra, ...fu, latitude: null, longitude: null });
     return { lead: out(l), interactions: history(l) };
   });
   route('POST', /^\/leads\/(\d+)\/followup$/, (q, b, id) => {
     const u = me();
     const l = getLead(id);
-    const fu = parseFu(b, day());
+    const t = day();
+    const fu = parseFu(b, t);
     const reason = str(b.reason, 300);
+    const open = !DONE.includes(l.status);
+    if (open && !fu.next_followup_date) throw new E(400, l.status === 'converted' ? 'Pick the setup date.' : 'Pick the next follow-up date.');
+    if (l.status === 'converted' && !fu.next_followup_time) throw new E(400, 'Pick the setup time.');
+    // Past a Hot or Warm lead's window, the answer steps down (Hot to Interested or Maybe later, Warm to Maybe later).
+    const temp = temperature(l, t);
+    let interest = null;
+    if (b.interest) {
+      const allowed = temp === 'hot' ? ['interested', 'maybe'] : temp === 'warm' ? ['maybe'] : [];
+      if (!allowed.includes(b.interest)) throw new E(400, 'That answer can only step a Hot or Warm lead down.');
+      interest = b.interest;
+    }
+    if (open) checkWindow(interest ? { status: l.status, interest, interest_date: t } : l, fu.next_followup_date, t, { reschedule: true });
     const from = l.next_followup_date ? `from ${when(l.next_followup_date, l.next_followup_time)} ` : '';
-    const comment = fu.next_followup_date
-      ? `${from ? `Follow-up moved ${from}to` : 'Follow-up set for'} ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
-      : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
-    record(l, u.id, { kind: 'note', date: day(), met_with: null, met_name: null, comment, status_after: null, ...fu, latitude: null, longitude: null });
+    const what = l.status === 'converted' ? 'Setup' : 'Follow-up';
+    const comment = (fu.next_followup_date
+      ? `${from ? `${what} moved ${from}to` : `${what} set for`} ${when(fu.next_followup_date, fu.next_followup_time)}`
+      : `${what} cancelled`) + (interest ? `. Now ${SAID[interest]}` : '') + (reason ? `: ${reason}` : '');
+    record(l, u.id, { kind: 'note', date: t, met_with: null, met_name: null, comment, status_after: null, interest, ...fu, latitude: null, longitude: null });
     return { lead: out(l), interactions: history(l) };
   });
 
@@ -773,7 +871,7 @@
     const t = today();
     const tom = addDays(t, 1);
     const leads = scoped(q);
-    const list = (fn) => leads.filter((l) => l.next_followup_date && fn(l.next_followup_date)).sort(fuSort).map(out);
+    const list = (fn) => leads.filter((l) => l.next_followup_date && fn(l.next_followup_date)).sort(rankSort(t)).map(out);
     const counts = {};
     for (const l of leads) {
       const f = l.next_followup_date;
@@ -789,11 +887,12 @@
       reasonCount.set(r.toLowerCase(), e);
     }
     const lostReasons = [...reasonCount.values()].sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason));
-    // Same as src/app.js: overdue 30+ days in an open stage has gone cold; open leads with no date have no next step.
+    // Same as src/app.js: overdue 30+ days in an open stage is Lost touch; open leads with no date have
+    // no next step (Setup leads first).
     const isCold = (l) => l.next_followup_date && l.next_followup_date < addDays(t, -COLD_DAYS) && COLD_STAGES.includes(l.status);
     const noNext = leads
       .filter((l) => !l.next_followup_date && !DONE.includes(l.status))
-      .sort((a, b) => (a.last_contact_date || a.created_date || '').localeCompare(b.last_contact_date || b.created_date || '') || a.id - b.id);
+      .sort((a, b) => (b.status === 'converted') - (a.status === 'converted') || (a.last_contact_date || a.created_date || '').localeCompare(b.last_contact_date || b.created_date || '') || a.id - b.id);
     const ids = new Set(leads.map((l) => l.id));
     const wk0 = weekStart(t);
     const movesWeek = Object.fromEntries(STATUSES.map((x) => [x, 0]));
@@ -807,8 +906,8 @@
       pipeline_value: pipelineValue,
       moves_week: movesWeek,
       lost_reasons: lostReasons,
-      overdue: leads.filter((l) => l.next_followup_date && l.next_followup_date < t && !isCold(l)).sort(fuSort).map(out),
-      cold: leads.filter(isCold).sort(fuSort).map(out),
+      overdue: leads.filter((l) => l.next_followup_date && l.next_followup_date < t && !isCold(l)).sort(rankSort(t)).map(out),
+      cold: leads.filter(isCold).sort(rankSort(t)).map(out),
       cold_days: COLD_DAYS,
       no_next: noNext.slice(0, 5).map(out),
       no_next_count: noNext.length,
@@ -859,7 +958,9 @@
     const inRange = (d) => d >= from && d <= to;
     const leadOf = (id) => db.leads.find((l) => l.id === id);
     const blank = (id) => ({ id, visits: 0, calls: 0, days_active: 0, new_leads: 0,
-      moved: Object.fromEntries([...PATH.slice(1), 'not_interested'].map((s) => [s, 0])), won: 0, won_value: 0, open_quotes: 0, open_value: 0, demos: 0, demo_won: 0 });
+      moved: Object.fromEntries([...PATH.slice(1), 'not_interested'].map((s) => [s, 0])), won: 0, won_value: 0, open_quotes: 0, open_value: 0, demos: 0, demo_won: 0,
+      temp: { hot: 0, warm: 0, cold: 0, none: 0 }, hot_said: 0, hot_won: 0,
+      followups: { on_time: 0, late: 0, not_done: 0 }, setups_scheduled: 0, setups_done: 0 });
     const people = new Map();
     const person = (id) => { if (!people.has(id)) people.set(id, blank(id)); return people.get(id); };
     const daily = new Map();
@@ -937,6 +1038,83 @@
       for (let k = 1; k <= furthest; k++) funnel.reached[PATH[k]]++;
       if (l.status === 'not_interested') funnel.not_interested++;
     }
+    // ---------- Hot, Warm, Cold; follow-ups on time; setups (same as src/reports.js) ----------
+    const temps = { hot: 0, warm: 0, cold: 0, none: 0 };
+    for (const l of db.leads) {
+      if (!mine(l) || !TEMP_STAGES.includes(l.status)) continue;
+      const k = temperature(l, t) || 'none';
+      temps[k]++;
+      person(l.owner_id).temp[k]++;
+    }
+    // The whole story of each of my leads that has an interaction matching `keep`, oldest first.
+    const story = (keep) => db.leads.filter(mine).map((l) => {
+      const list = db.acts.filter((a) => a.lead_id === l.id).sort((a, b) => (a.date === b.date ? a.id - b.id : a.date < b.date ? -1 : 1));
+      return list.some(keep) ? { l, list } : null;
+    }).filter(Boolean);
+    const isWin = (a) => WON.includes(a.status_after) && !WON.includes(stageKey(a.status_from));
+    const hotWon = { said: 0, won_in_week: 0 };
+    for (const { l, list } of story((a) => a.interest === 'ready' && inRange(a.date))) {
+      const first = list.find((a) => a.interest === 'ready' && inRange(a.date));
+      hotWon.said++;
+      person(l.owner_id).hot_said++;
+      const end = addDays(first.date, HOT_DAYS - 1);
+      if (list.some((a) => isWin(a) && a.date >= first.date && a.date <= end)) { hotWon.won_in_week++; person(l.owner_id).hot_won++; }
+    }
+    const hotAgain = db.leads.filter((l) => mine(l) && !WON.includes(l.status)).map((l) => {
+      const said = db.acts.filter((a) => a.lead_id === l.id && a.interest === 'ready');
+      return { id: l.id, business_name: l.business_name, status: l.status, salesperson: out(l).salesperson, times: said.length,
+        last: said.reduce((m, a) => (a.date > m ? a.date : m), '') };
+    }).filter((x) => x.times >= 3).sort((a, b) => b.times - a.times || b.last.localeCompare(a.last)).slice(0, 20);
+    // Follow-ups due in the range: on time, late (after the day, or moved once the day had passed),
+    // or not done yet; moving a date before it is due just replans it.
+    const onTime = { on_time: 0, late: 0, not_done: 0, by_temp: {} };
+    for (const { l, list } of story((a) => a.next_followup_date && inRange(a.next_followup_date))) {
+      let plan = null;
+      let said = { interest: null, interest_date: null };
+      let status = null;
+      const close = (what) => {
+        if (plan && inRange(plan.date)) {
+          onTime[what]++;
+          const b = (onTime.by_temp[plan.badge] = onTime.by_temp[plan.badge] || { on_time: 0, late: 0, not_done: 0 });
+          b[what]++;
+          person(l.owner_id).followups[what]++;
+        }
+        plan = null;
+      };
+      for (const a of list) {
+        status = stageKey(a.status_after || a.status_from || status);
+        if (a.kind !== 'note') { if (plan) close(a.date <= plan.date ? 'on_time' : 'late'); }
+        else if (plan && a.next_followup_date !== plan.date) { if (a.date > plan.date) close('late'); else plan = null; }
+        if (a.interest) said = { interest: a.interest, interest_date: a.date };
+        if (a.next_followup_date && (!plan || plan.date !== a.next_followup_date)) {
+          plan = { date: a.next_followup_date, badge: status === 'converted' ? 'setup' : temperature({ status, ...said }, a.next_followup_date) || 'none' };
+        }
+        if (!a.next_followup_date && (a.kind !== 'note' || a.status_after)) plan = null;
+      }
+      if (plan && plan.date < t) close('not_done');
+    }
+    const setups = { scheduled: 0, done: 0, avg_days: null, pushed: [] };
+    const doneDays = [];
+    for (const { l, list } of story((a) => (a.status_after === 'converted' || a.status_after === 'onboarded') && inRange(a.date))) {
+      let since = null;
+      list.forEach((a, k) => {
+        if (a.status_after === 'converted' && (k === 0 || stageKey(a.status_from) !== 'converted')) {
+          since = a.date;
+          if (inRange(a.date)) { setups.scheduled++; person(l.owner_id).setups_scheduled++; }
+        }
+        if (a.status_after === 'onboarded' && a.status_from !== 'onboarded' && inRange(a.date)) {
+          setups.done++;
+          person(l.owner_id).setups_done++;
+          if (since) doneDays.push(daysBetween(since, a.date));
+        }
+      });
+    }
+    if (doneDays.length) setups.avg_days = Math.round((doneDays.reduce((n, d) => n + d, 0) / doneDays.length) * 10) / 10;
+    setups.pushed = db.leads.filter((l) => mine(l) && l.status === 'converted').map((l) => ({
+      id: l.id, business_name: l.business_name, salesperson: out(l).salesperson, next_followup_date: l.next_followup_date,
+      times: db.acts.filter((a) => a.lead_id === l.id && a.kind === 'note' && !a.status_after && a.status_from === 'converted' && a.next_followup_date && a.date >= l.stage_since).length,
+    })).filter((x) => x.times >= 2).sort((a, b) => b.times - a.times || a.business_name.localeCompare(b.business_name)).slice(0, 20);
+
     if (!owner) for (const u of db.users) if (u.active && u.role === 'sales') person(u.id);
     const rows = [...people.values()].map((x) => {
       const u = db.users.find((y) => y.id === x.id) || { name: 'Unknown', role: 'sales', active: false };
@@ -954,6 +1132,11 @@
       funnel,
       demo_effect: demoEffect,
       lost_reasons: [...lost.values()].map((e) => ({ reason: e.reason, n: e.ids.size })).sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason)),
+      temps,
+      hot_won: hotWon,
+      hot_again: hotAgain,
+      followups: onTime,
+      setups,
     };
   });
 
@@ -1020,11 +1203,12 @@
     db.imports.push(imp);
     for (const r of ready) {
       const l = blankLead({ ...r.lead, owner_id: r.owner_id, created_by: me().id, created_date: t, stage_since: r.last_contact_date || t,
-        last_contact_date: r.last_contact_date, next_followup_date: r.next_followup_date, next_followup_type: r.next_followup_date ? 'visit' : null, import_id: imp.id });
+        last_contact_date: r.last_contact_date, next_followup_date: r.next_followup_date, next_followup_type: r.next_followup_date ? 'visit' : null, import_id: imp.id,
+        interest: r.interest || null, interest_date: r.interest ? r.last_contact_date || t : null });
       db.leads.push(l);
       if (r.comment) {
         db.acts.push({ id: ++db.n.a, lead_id: l.id, user_id: me().id, kind: 'note', date: t, met_with: null, met_name: null, comment: r.comment,
-          status_after: null, status_from: l.status, quote_amount: null, lost_reason: null, created_at: nowIso() });
+          status_after: null, status_from: l.status, quote_amount: null, lost_reason: null, interest: null, created_at: nowIso() });
       }
     }
     const owner = b.owner_id ? (db.users.find((u) => u.id === Number(b.owner_id)) || {}).name : null;
@@ -1060,8 +1244,8 @@
     const days = Math.min(Math.max(Number(q.get('days')) || 14, 1), 62);
     const to = addDays(from, days - 1);
     const leads = scoped(q);
-    const items = leads.filter((l) => l.next_followup_date && l.next_followup_date >= from && l.next_followup_date <= to).sort(fuSort).map(out);
-    const overdue = from <= t ? leads.filter((l) => l.next_followup_date && l.next_followup_date < t).sort(fuSort).map(out) : [];
+    const items = leads.filter((l) => l.next_followup_date && l.next_followup_date >= from && l.next_followup_date <= to).sort(rankSort(t)).map(out);
+    const overdue = from <= t ? leads.filter((l) => l.next_followup_date && l.next_followup_date < t).sort(rankSort(t)).map(out) : [];
     const list = [];
     for (let i = 0; i < days; i++) {
       const date = addDays(from, i);

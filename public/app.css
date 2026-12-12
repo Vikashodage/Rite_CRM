@@ -405,10 +405,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
   color: inherit;
   text-decoration: none;
 }
-.ledger-main:hover .ledger-title { text-decoration: underline; }
+.ledger-main:hover .ledger-title .name { text-decoration: underline; }
 .ledger-title {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-weight: 700;
+}
+.ledger-title .name {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -791,6 +796,10 @@ select.input {
 .ledger-meta .age { flex: none; margin-left: 0; }
 .ledger-meta .price { flex: none; font-family: var(--stamp-font); font-weight: 600; font-size: 1rem; color: var(--text); }
 .ledger-meta .where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* One line only: on a narrow phone, a tag that doesn't fit whole drops to a hidden second line
+   instead of pushing the row wider. The place shrinks first, down to a few letters. */
+.ledger-meta { flex-wrap: wrap; row-gap: 12px; overflow: hidden; height: 23px; }
+.ledger-meta .where { flex: 1 1 0; min-width: 48px; }
 
 /* Stage tabs on Leads: one tab per stage, its count beside the name. */
 .stage-tabs {
@@ -1407,3 +1416,56 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 }
 .push-box p { margin: 0 0 10px; max-width: 60ch; }
 .push-box .btn-row > .btn { flex: 0 1 auto; }
+
+/* ---------- Hot, Warm, Cold ----------
+   What the customer said, cooled by time. Solid small tags, so they never read as a stage pill. */
+.temp {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: .78rem;
+  font-weight: 700;
+  line-height: 1.6;
+  white-space: nowrap;
+  background: var(--tw, #f1f3f4);
+  color: var(--tc, var(--muted));
+}
+.t-hot { --tw: #d93025; --tc: #fff; }
+.t-warm { --tw: #f9ab00; --tc: #202124; }
+.t-cold { --tw: #1a73e8; --tc: #fff; }
+.t-setup { --tw: #e6f4ea; --tc: #137333; }
+.t-none { --tw: #f1f3f4; --tc: #5f6368; }
+.temp-line { margin: 8px 0 0; font-size: .92rem; color: var(--text); }
+.temp-line .temp { margin-right: 4px; }
+.timeline .t-said { margin-top: 2px; font-size: .9rem; color: var(--muted); }
+.timeline .t-said strong { color: var(--text); }
+
+/* Follow-up window and problems, said as you pick. */
+.fu-window { margin: -2px 0 8px; color: var(--muted); }
+.fu-summary.is-problem { color: var(--late-text); font-weight: 700; }
+.stamp.is-setup .k { font-weight: 700; opacity: 1; }
+.step-down { border-color: var(--due-bar); background: var(--due-wash); }
+
+/* Leads: filter by badge. Pressed chips take the badge colour. */
+.temp-chips { padding-top: 0; }
+.chip .n:not(:empty) { margin-left: 6px; font-size: .85rem; color: var(--muted); }
+.chip.t-hot[aria-pressed="true"], .chip.t-warm[aria-pressed="true"], .chip.t-cold[aria-pressed="true"] {
+  border-color: var(--tw);
+  background: var(--tw);
+  color: var(--tc);
+}
+.chip[aria-pressed="true"] .n { color: inherit; }
+.chip.t-hot, .chip.t-warm, .chip.t-cold, .chip.t-none { background: var(--paper); color: var(--text); }
+
+/* Reports: badge tiles link to the list. */
+.temp-tiles { grid-template-columns: repeat(4, 1fr); }
+.temp-tiles li { padding: 0; }
+.temp-tiles a { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; color: inherit; text-decoration: none; }
+.temp-tiles .t-hot .n { color: #c5221f; }
+.temp-tiles .t-warm .n { color: #b06000; }
+.temp-tiles .t-cold .n { color: #1967d2; }
+@media (min-width: 900px) {
+  .temp-tiles { grid-template-columns: repeat(4, 1fr); }
+}

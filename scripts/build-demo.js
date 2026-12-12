@@ -11,7 +11,10 @@ const font = (file) =>
   `url("data:font/woff2;base64,${fs.readFileSync(path.join(root, 'public/fonts', file)).toString('base64')}")`;
 
 let css = read('public/app.css').replace(/url\("\/fonts\/([^"]+)"\)/g, (_, f) => font(f));
-const js = read('public/app.js');
+// The logo goes in as a data URL: the preview page has no server to fetch /icons/ from.
+const logo = `data:image/svg+xml;base64,${fs.readFileSync(path.join(root, 'public/icons/icon.svg')).toString('base64')}`;
+const js = read('public/app.js').split('"/icons/icon.svg"').join(`"${logo}"`);
+if (js.includes('/icons/icon.svg')) throw new Error('Logo path left in the preview');
 const sample = read('demo/sample-data.js');
 const mock = read('demo/mock-api.js');
 // The import page reads sheets in the browser with the same code the server uses.

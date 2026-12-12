@@ -34,6 +34,7 @@
     ['staff_mobile', 'Staff mobile'],
     ['business_mobile', 'Business number'],
     ['status', 'Stage'],
+    ['rating', 'Hot / Warm / Cold'],
     ['quote_amount', 'Quotation amount'],
     ['lost_reason', 'Not-interested reason'],
     ['next_followup_date', 'Next visit date'],
@@ -70,6 +71,8 @@
       'shop mobile', 'shop contact', 'outlet number', 'outlet phone', 'landline', 'landline number', 'office number',
       'restaurant number', 'hotel number', 'telephone', 'tel', 'tel no', 'store number'],
     status: ['stage', 'status', 'lead status', 'pipeline stage', 'lead stage', 'current status', 'current stage'],
+    rating: ['rating', 'hot warm cold', 'hotwarmcold', 'temperature', 'temp', 'lead rating', 'lead temperature', 'lead type',
+      'priority', 'interest level', 'customer said', 'lead quality', 'hot cold'],
     quote_amount: ['quotation amount', 'quotation', 'quote amount', 'quote', 'quoted amount', 'quotation value', 'deal value',
       'deal amount', 'deal size', 'amount', 'value', 'price', 'quoted price', 'quotation rs', 'amount rs'],
     lost_reason: ['not interested reason', 'reason', 'lost reason', 'reason for no', 'why not interested', 'rejection reason',
@@ -153,8 +156,9 @@
     ['not_interested', ['not interested', 'notinterested', 'not intrested', 'not interest', 'lost', 'rejected', 'declined',
       'dead', 'closed lost', 'drop', 'dropped', 'no interest', 'ni']],
     ['onboarded', ['onboarded', 'onboard', 'on boarded', 'live', 'installed', 'setup done', 'set up done', 'running', 'active']],
-    ['converted', ['converted', 'won', 'closed won', 'sale', 'sold', 'deal done', 'order received', 'payment received',
-      'confirmed', 'deal closed']],
+    // 'converted' is shown as Setup: the deal is agreed and the software is still to be set up.
+    ['converted', ['setup', 'set up', 'setup pending', 'set up pending', 'to set up', 'setup due', 'converted', 'won',
+      'closed won', 'sale', 'sold', 'deal done', 'order received', 'payment received', 'confirmed', 'deal closed']],
     ['closing', ['closing', 'negotiation', 'negotiating', 'final stage', 'final discussion', 'about to close']],
     ['quotation_sent', ['quotation sent', 'quotation', 'quote sent', 'quoted', 'proposal sent', 'proposal', 'quote',
       'quotation given', 'quote given']],
@@ -169,6 +173,19 @@
     for (const [st, words] of STAGE_WORDS) if (st === s.replace(/ /g, '_') || words.includes(s)) return st;
     if (/\bnot\b.*\binter/.test(s)) return 'not_interested';
     return null;
+  }
+
+  // Hot / Warm / Cold in a sheet stands for what the customer said: Ready to buy / Interested / Maybe later.
+  const RATING_WORDS = [
+    ['ready', ['hot', 'very hot', 'ready', 'ready to buy', 'high', 'a']],
+    ['interested', ['warm', 'interested', 'medium', 'mid', 'b']],
+    ['maybe', ['cold', 'maybe', 'maybe later', 'later', 'low', 'c']],
+  ];
+  function ratingOf(v) {
+    const s = norm(v);
+    if (!s) return null;
+    for (const [r, words] of RATING_WORDS) if (words.includes(s)) return r;
+    return undefined;
   }
 
   const MULT = { k: 1e3, thousand: 1e3, l: 1e5, lac: 1e5, lacs: 1e5, lakh: 1e5, lakhs: 1e5, cr: 1e7, crore: 1e7, crores: 1e7 };
@@ -337,6 +354,16 @@
       if (!status) row.errors.push(`Stage "${sw}" not recognised: choose what it means below`);
       lead.status = status || 'interested';
 
+      // A rating column, or Hot / Warm / Cold written in the stage column.
+      const rw = String(cell(r, 'rating')).trim();
+      let interest = ratingOf(rw);
+      if (interest === undefined) {
+        row.warnings.push(`Rating "${rw}" isn't Hot, Warm or Cold, left empty`);
+        interest = null;
+      }
+      if (!interest && ['hot', 'warm', 'cold'].includes(norm(sw))) interest = ratingOf(sw);
+      row.interest = ['interested', 'quotation_sent', 'closing'].includes(lead.status) ? interest : null;
+
       const amt = amountOf(cell(r, 'quote_amount'));
       if (Number.isNaN(amt) || amt === 0 || amt > 100000000) {
         if (amt !== 0) row.warnings.push(`Quotation "${cell(r, 'quote_amount')}" isn't an amount, left empty`);
@@ -450,7 +477,7 @@
   });
 
 
-  const api = { FIELDS, PHONE_FIELDS, MAX_ROWS, bad, norm, guessMapping, findHeader, stageOf, amountOf, dateOf, monthFirstColumn,
+  const api = { FIELDS, PHONE_FIELDS, MAX_ROWS, bad, norm, guessMapping, findHeader, stageOf, ratingOf, amountOf, dateOf, monthFirstColumn,
     phonesOf, prepare, planImport, summary, view };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.RiteImport = api;

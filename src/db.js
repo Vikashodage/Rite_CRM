@@ -337,6 +337,15 @@ const MIGRATIONS = [
            ORDER BY i.date DESC, i.id DESC LIMIT 1) = 'visited';
   UPDATE leads SET status = 'interested' WHERE status = 'visited';
   `,
+
+  // v13: what the customer said on a visit or call ('ready', 'interested' or 'maybe'), which with
+  // its date makes the lead Hot, Warm or Cold (see U.temperature). Existing leads start unrated.
+  // (The stages 'converted' and 'onboarded' keep their keys; they are now called Setup and Converted.)
+  `
+  ALTER TABLE leads ADD COLUMN interest TEXT;
+  ALTER TABLE leads ADD COLUMN interest_date TEXT;
+  ALTER TABLE interactions ADD COLUMN interest TEXT;
+  `,
 ];
 
 function openDb(file) {

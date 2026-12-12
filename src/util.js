@@ -109,8 +109,9 @@ function str(v, max = 200) {
   return s;
 }
 
-// A lead in an open stage before Converted whose follow-up was due more than COLD_DAYS ago has gone
-// cold: Home lists it apart from Overdue, and reminders leave it out of the overdue count.
+// A lead in an open stage before Setup whose follow-up was due more than COLD_DAYS ago is "Lost touch":
+// Home lists it apart from Overdue, and reminders leave it out of the overdue count.
+// (Not the same as a Cold lead, which is about what the customer said; see temperature below.)
 const COLD_DAYS = 30;
 const COLD_STAGES = ['interested', 'quotation_sent', 'closing'];
 
@@ -121,7 +122,61 @@ const stageKey = (v) => (v == null ? v : OLD_STAGES[v] || v);
 // The same, in SQL, for a column that may hold the old name.
 const stageSql = (col) => `(CASE ${col} WHEN 'visited' THEN 'interested' ELSE ${col} END)`;
 
+/*
+ * What the customer said on the latest visit or call sets how hot a lead is, and time cools it:
+ * "Ready to buy" is Hot for 7 days, then Warm for 21; "Interested" is Warm for 21 days; then Cold.
+ * "Maybe later" is Cold. Only open stages before Setup have a temperature.
+ */
+const INTEREST = ['ready', 'interested', 'maybe'];
+const HOT_DAYS = 7;
+const WARM_DAYS = 21;
+const TEMP_STAGES = ['interested', 'quotation_sent', 'closing'];
+
+function daysBetween(from, to) {
+  const t = (d) => Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10));
+  return Math.round((t(to) - t(from)) / 864e5);
+}
+
+/** 'hot', 'warm', 'cold', or null (not rated, or not an open stage). */
+function temperature(lead, today) {
+  if (!lead || !lead.interest || !lead.interest_date || !TEMP_STAGES.includes(lead.status)) return null;
+  const age = daysBetween(lead.interest_date, today);
+  if (lead.interest === 'ready') return age < HOT_DAYS ? 'hot' : age < HOT_DAYS + WARM_DAYS ? 'warm' : 'cold';
+  if (lead.interest === 'interested') return age < WARM_DAYS ? 'warm' : 'cold';
+  return 'cold';
+}
+
+/**
+ * The last day a lead keeps its current badge, or null for Cold (no limit). A follow-up must fall
+ * on or before it, so a Hot lead is seen again while it is still Hot.
+ */
+function badgeEnds(lead, today) {
+  const t = temperature(lead, today);
+  if (t === 'hot') return addDays(lead.interest_date, HOT_DAYS - 1);
+  if (t === 'warm') return addDays(lead.interest_date, (lead.interest === 'ready' ? HOT_DAYS : 0) + WARM_DAYS - 1);
+  return null;
+}
+
+/** The same in SQL, for filtering and sorting. `today` must be a checked YYYY-MM-DD date. */
+function temperatureSql(today, l = 'l') {
+  if (!isDate(today)) throw new Error('temperatureSql needs a date');
+  const since = (n) => `date('${today}', '-${n} days')`;
+  return `(CASE WHEN ${l}.status IN ('${TEMP_STAGES.join("', '")}') AND ${l}.interest IS NOT NULL AND ${l}.interest_date IS NOT NULL THEN
+    CASE WHEN ${l}.interest = 'ready' AND ${l}.interest_date > ${since(HOT_DAYS)} THEN 'hot'
+         WHEN (${l}.interest = 'ready' AND ${l}.interest_date > ${since(HOT_DAYS + WARM_DAYS)})
+           OR (${l}.interest = 'interested' AND ${l}.interest_date > ${since(WARM_DAYS)}) THEN 'warm'
+         ELSE 'cold' END END)`;
+}
+
 module.exports = {
+  INTEREST,
+  HOT_DAYS,
+  WARM_DAYS,
+  TEMP_STAGES,
+  daysBetween,
+  temperature,
+  temperatureSql,
+  badgeEnds,
   COLD_DAYS,
   COLD_STAGES,
   stageKey,

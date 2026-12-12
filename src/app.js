@@ -31,21 +31,26 @@ const { workbook } = require('./xlsx');
 const U = require('./util');
 const { HttpError, str } = U;
 
-// Pipeline, in order. "Converted" means the deal is closed and setup is still to do;
-// "Onboarded" means it is set up and running.
+// Pipeline, in order. The keys stay as they were stored; the names changed:
+// 'converted' is "Setup" (deal agreed, software still to set up, on a set date);
+// 'onboarded' is "Converted" (set up and in use).
 // 'interested' is shown as "In follow-up": it took in the old "Visited" stage too (see U.stageKey).
 const STATUSES = ['interested', 'quotation_sent', 'closing', 'converted', 'onboarded', 'not_interested'];
 const STATUS_LABELS = {
   interested: 'In follow-up',
   quotation_sent: 'Quotation sent',
   closing: 'Closing',
-  converted: 'Converted',
-  onboarded: 'Onboarded',
+  converted: 'Setup',
+  onboarded: 'Converted',
   not_interested: 'Not interested',
 };
+// What the customer said, as the salesperson taps it.
+const INTEREST_LABELS = { ready: 'Ready to buy', interested: 'Interested', maybe: 'Maybe later' };
+const TEMP_LABELS = { hot: 'Hot', warm: 'Warm', cold: 'Cold' };
 // Finished stages: nothing more to follow up.
 const DONE_STATUSES = ['onboarded', 'not_interested'];
-// Stage names in old history, which is kept as it was recorded.
+// Stage names in old history, which is kept as it was recorded. (Audit lines written before
+// the rename keep the names of their day: "Converted" there meant what is now Setup.)
 const stageLabel = (s) => STATUS_LABELS[s] || { visited: 'Visited' }[s] || s;
 // Groups the Leads list can filter on, besides each stage. follow_up is kept for old links.
 const STAGE_GROUPS = {
@@ -79,6 +84,7 @@ const LEAD_COLS = `l.id, l.owner_id, l.business_name, l.business_type, l.outlets
   l.manager_name, l.manager_mobile, l.staff_name, l.staff_mobile, l.business_mobile,
   l.next_followup_date, l.next_followup_time, l.next_followup_type, l.next_followup_note,
   l.quote_amount, l.lost_reason, l.stage_since, l.last_contact_date, l.created_date, l.created_at, l.import_id,
+  l.interest, l.interest_date,
   l.updated_at, u.name AS salesperson`;
 
 const FOLLOWUP_ORDER = `l.next_followup_date, l.next_followup_time IS NULL, l.next_followup_time,
@@ -223,10 +229,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     insertInteraction: db.prepare(`
       INSERT INTO interactions (lead_id, user_id, kind, date, met_with, met_name, comment, status_after,
         status_from, next_followup_date, next_followup_time, next_followup_type, next_followup_note,
-        quote_amount, lost_reason, latitude, longitude, demo, created_at)
+        quote_amount, lost_reason, latitude, longitude, demo, interest, created_at)
       VALUES (@lead_id, @user_id, @kind, @date, @met_with, @met_name, @comment, @status_after,
         @status_from, @next_followup_date, @next_followup_time, @next_followup_type, @next_followup_note,
-        @quote_amount, @lost_reason, @latitude, @longitude, @demo, @created_at)`),
+        @quote_amount, @lost_reason, @latitude, @longitude, @demo, @interest, @created_at)`),
   };
 
   const audit = createAudit(db);
@@ -380,16 +386,22 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (v === null || v === undefined || v === '') return null;
     const n = Number(String(v).replace(/[₹,\s]/g, ''));
     if (!Number.isInteger(n) || n < 1 || n > MAX_AMOUNT) {
-      throw new HttpError(400, 'Quotation amount must be whole rupees, like 45000.');
+      throw new HttpError(400, 'Amount must be whole rupees, like 45000.');
     }
     return n;
   }
 
-  // Each stage needs its own detail: a price once a quotation is out, a reason when they say no.
+  // Each stage needs its own detail: a price once a quotation is out, the agreed amount at Setup,
+  // the final amount once Converted, a reason when they say no.
   // `lead` holds what is already saved, so an amount entered earlier still counts.
+  const AMOUNT_NEEDED = {
+    quotation_sent: 'Enter the quotation amount.',
+    converted: 'Enter the agreed amount.',
+    onboarded: 'Enter the final amount.',
+  };
   function checkStage(status, fields, lead = {}) {
-    if (status === 'quotation_sent' && !(fields.quote_amount || lead.quote_amount)) {
-      throw new HttpError(400, 'Enter the quotation amount.');
+    if (AMOUNT_NEEDED[status] && !(fields.quote_amount || lead.quote_amount)) {
+      throw new HttpError(400, AMOUNT_NEEDED[status]);
     }
     if (status === 'not_interested' && !(fields.lost_reason || lead.lost_reason)) {
       throw new HttpError(400, 'Choose why they are not interested.');
@@ -413,6 +425,42 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       next_followup_type: type,
       next_followup_note: str(body.next_followup_note, 300),
     };
+  }
+
+  /*
+   * A Hot lead is followed up while it is still Hot, a Warm one while it is still Warm; Cold has no
+   * limit. `l` has the stage and what the customer said (interest, interest_date).
+   */
+  function checkWindow(l, date, today, { reschedule = false } = {}) {
+    const end = U.badgeEnds(l, today);
+    if (!end || !date || date <= end) return;
+    const hot = U.temperature(l, today) === 'hot';
+    const other = hot ? 'Interested' : 'Maybe later';
+    throw new HttpError(
+      400,
+      `A ${hot ? 'Hot' : 'Warm'} lead needs a follow-up by ${U.prettyDate(end)}. Pick a nearer date, or ` +
+        (reschedule ? `change what they said to ${other}.` : `choose ${other}.`)
+    );
+  }
+
+  /*
+   * A visit or call on a lead that stays open: what the customer said is required before Setup, and
+   * every open lead needs its next date (the setup date and time at Setup). Not for an old record
+   * being filled in, which changes nothing on the lead.
+   */
+  function checkNextStep(lead, it, today) {
+    if (it.kind === 'note') return;
+    const status = it.status_after || lead.status;
+    if (!U.TEMP_STAGES.includes(status)) it.interest = null;
+    else if (!it.interest) throw new HttpError(400, 'Choose what the customer said: Ready to buy, Interested or Maybe later.');
+    if (DONE_STATUSES.includes(status)) return;
+    if (status === 'converted') {
+      if (!it.next_followup_date) throw new HttpError(400, 'Pick the setup date.');
+      if (!it.next_followup_time) throw new HttpError(400, 'Pick the setup time.');
+      return;
+    }
+    if (!it.next_followup_date) throw new HttpError(400, 'Pick the next follow-up date.');
+    checkWindow({ status, interest: it.interest, interest_date: it.date }, it.next_followup_date, today);
   }
 
   // Old records can be typed in with their real dates, up to 3 years back.
@@ -461,8 +509,11 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     }
     const fu = parseFollowup(body, today);
     const lost_reason = status_after === 'not_interested' ? clean(str(body.lost_reason, 200)) : null;
+    const interest = body.interest || null;
+    if (interest && !U.INTEREST.includes(interest)) throw new HttpError(400, 'Choose what the customer said.');
     return {
       kind,
+      interest,
       date,
       met_with,
       met_name: str(body.met_name, 100),
@@ -480,7 +531,14 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   function recordInteraction(lead, userId, it) {
     const old = olderVisit(lead, it);
     if (old) {
-      q.insertInteraction.run({ lead_id: lead.id, user_id: userId, created_at: U.nowIso(), ...old, status_from: lead.status });
+      q.insertInteraction.run({
+        interest: null,
+        lead_id: lead.id,
+        user_id: userId,
+        created_at: U.nowIso(),
+        ...old,
+        status_from: lead.status,
+      });
       db.prepare('UPDATE leads SET updated_at = ? WHERE id = ?').run(U.nowIso(), lead.id);
       return;
     }
@@ -488,6 +546,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       quote_amount: null,
       lost_reason: null,
       demo: null,
+      interest: null,
       lead_id: lead.id,
       user_id: userId,
       created_at: U.nowIso(),
@@ -503,10 +562,13 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     // The reason only describes a lead that is currently "not interested"; reviving it clears it.
     const lostReason =
       it.status_after === 'not_interested' ? it.lost_reason || lead.lost_reason : it.status_after ? null : lead.lost_reason;
+    // A new answer from the customer restarts the Hot / Warm / Cold clock.
+    const interest = it.interest || lead.interest || null;
+    const interestDate = it.interest ? it.date : lead.interest_date || null;
     db.prepare(
       `UPDATE leads SET next_followup_date = ?, next_followup_time = ?, next_followup_type = ?,
         next_followup_note = ?, last_contact_date = ?, status = COALESCE(?, status), stage_since = ?,
-        quote_amount = COALESCE(?, quote_amount), lost_reason = ?, updated_at = ?
+        quote_amount = COALESCE(?, quote_amount), lost_reason = ?, interest = ?, interest_date = ?, updated_at = ?
        WHERE id = ?`
     ).run(
       it.next_followup_date,
@@ -518,6 +580,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       stageSince,
       it.quote_amount ?? null,
       lostReason ?? null,
+      interest,
+      interestDate,
       U.nowIso(),
       lead.id
     );
@@ -908,24 +972,46 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       where.push('l.next_followup_date IS NULL');
     }
 
-    // Counts for the stage tabs follow every filter except the stage itself.
+    // Hot / Warm / Cold, or 'none' for leads before Setup that nobody has rated yet.
+    const tempSql = U.temperatureSql(today);
+    const tempWhere = [];
+    const temp = String(req.query.temp || '');
+    if (TEMP_LABELS[temp]) tempWhere.push(`${tempSql} = '${temp}'`);
+    else if (temp === 'none') tempWhere.push(`${tempSql} IS NULL AND l.status IN ('${U.TEMP_STAGES.join("', '")}')`);
+
+    const stageWhere = [];
+    const stageParams = [];
+    const wanted = U.stageKey(req.query.status);
+    if (STATUSES.includes(wanted)) {
+      stageWhere.push('l.status = ?');
+      stageParams.push(wanted);
+    } else if (STAGE_GROUPS[req.query.status]) {
+      const g = STAGE_GROUPS[req.query.status];
+      stageWhere.push(`l.status IN (${g.map(() => '?').join(', ')})`);
+      stageParams.push(...g);
+    } else if (req.query.status === 'open') {
+      stageWhere.push(`l.status NOT IN ('${DONE_STATUSES.join("', '")}')`);
+    }
+
+    // Counts for the stage tabs follow every filter except the stage itself; the Hot / Warm / Cold
+    // counts, every filter except that one.
     const stageCounts = Object.fromEntries(STATUSES.map((st) => [st, 0]));
     for (const r of db
-      .prepare(`SELECT l.status, COUNT(*) AS n FROM leads l WHERE ${where.join(' AND ')} GROUP BY l.status`)
+      .prepare(`SELECT l.status, COUNT(*) AS n FROM leads l WHERE ${[...where, ...tempWhere].join(' AND ')} GROUP BY l.status`)
       .all(...params)) {
       stageCounts[r.status] = r.n;
     }
-    const wanted = U.stageKey(req.query.status);
-    if (STATUSES.includes(wanted)) {
-      where.push('l.status = ?');
-      params.push(wanted);
-    } else if (STAGE_GROUPS[req.query.status]) {
-      const g = STAGE_GROUPS[req.query.status];
-      where.push(`l.status IN (${g.map(() => '?').join(', ')})`);
-      params.push(...g);
-    } else if (req.query.status === 'open') {
-      where.push(`l.status NOT IN ('onboarded', 'not_interested')`);
+    const tempCounts = { hot: 0, warm: 0, cold: 0, none: 0 };
+    for (const r of db
+      .prepare(
+        `SELECT COALESCE(${tempSql}, 'none') AS t, COUNT(*) AS n FROM leads l
+         WHERE ${[...where, ...stageWhere, `l.status IN ('${U.TEMP_STAGES.join("', '")}')`].join(' AND ')} GROUP BY 1`
+      )
+      .all(...params, ...stageParams)) {
+      tempCounts[r.t] = r.n;
     }
+    where.push(...tempWhere, ...stageWhere);
+    params.push(...stageParams);
 
     const sorts = {
       recent: 'l.updated_at DESC',
@@ -933,6 +1019,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
       outlets: 'l.outlets IS NULL, l.outlets DESC, l.business_name COLLATE NOCASE',
       amount: 'l.quote_amount IS NULL, l.quote_amount DESC, l.business_name COLLATE NOCASE',
       stuck: `l.stage_since IS NULL, l.stage_since, l.business_name COLLATE NOCASE`,
+      // Hottest first, as Home orders things: Setup, Hot, Warm, Cold, then the rest; the freshest
+      // answer first within each.
+      hot: `CASE WHEN l.status = 'converted' THEN 0 ELSE CASE ${tempSql} WHEN 'hot' THEN 1 WHEN 'warm' THEN 2 WHEN 'cold' THEN 3 ELSE 4 END END,
+        l.interest_date DESC, l.next_followup_date IS NULL, ${FOLLOWUP_ORDER}`,
       name: 'l.business_name COLLATE NOCASE ASC',
       created: 'l.created_at DESC',
     };
@@ -945,7 +1035,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const rows = db
       .prepare(`SELECT ${LEAD_COLS}, ${LAST_COMMENT} ${base} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .all(...params, limit, offset);
-    res.json({ total, leads: rows, today, stage_counts: stageCounts });
+    res.json({ total, leads: rows, today, stage_counts: stageCounts, temp_counts: tempCounts });
   });
 
   // Tells a salesperson if a number is already in the system. Details are only
@@ -987,6 +1077,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const visit = body.visit ? parseInteraction(body.visit, today) : null;
     if (visit) {
       checkStage(visit.status_after, visit, lead);
+      checkNextStep(lead, visit, today);
     } else {
       checkStage(lead.status, lead);
     }
@@ -1089,8 +1180,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
     const parsed = parseInteraction(req.body || {}, today);
-    const it = olderVisit(lead, parsed) || parsed;
+    const old = olderVisit(lead, parsed);
+    const it = old || parsed;
     checkStage(it.status_after, it, lead);
+    if (!old) checkNextStep(lead, it, today);
     db.transaction(() => {
       recordInteraction(lead, req.user.id, it);
       auditStage(req, lead, it.status_after);
@@ -1099,7 +1192,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   });
 
   // Move a lead to another stage without logging a visit. A short note is required so the
-  // history says why. Finished stages clear the follow-up; others keep it.
+  // history says why. A follow-up sent with it replaces the lead's; otherwise finished stages clear
+  // it and others keep it. Setup needs its date and time; any open stage needs a next date.
   api.post('/leads/:id/stage', requireUser, (req, res) => {
     const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
@@ -1115,6 +1209,21 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     };
     checkStage(status, extra, lead);
     const done = DONE_STATUSES.includes(status);
+    const given = body.next_followup_date ? parseFollowup(body, today) : null;
+    const keep = done ? parseFollowup({}, today) : {
+      next_followup_date: lead.next_followup_date,
+      next_followup_time: lead.next_followup_time,
+      next_followup_type: lead.next_followup_type,
+      next_followup_note: lead.next_followup_note,
+    };
+    const fu = given || keep;
+    if (status === 'converted') {
+      if (!given) throw new HttpError(400, 'Pick the setup date.');
+      if (!given.next_followup_time) throw new HttpError(400, 'Pick the setup time.');
+    } else if (!done) {
+      if (!fu.next_followup_date) throw new HttpError(400, 'Pick the next follow-up date.');
+      if (given) checkWindow({ ...lead, status }, given.next_followup_date, today);
+    }
     db.transaction(() => {
       auditStage(req, lead, status);
       recordInteraction(lead, req.user.id, {
@@ -1125,10 +1234,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
         comment,
         status_after: status,
         ...extra,
-        next_followup_date: done ? null : lead.next_followup_date,
-        next_followup_time: done ? null : lead.next_followup_time,
-        next_followup_type: done ? null : lead.next_followup_type,
-        next_followup_note: done ? null : lead.next_followup_note,
+        ...fu,
         latitude: null,
         longitude: null,
       });
@@ -1137,16 +1243,39 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   });
 
   // Move or clear the next follow-up without logging a visit. Kept in history as a note.
+  // An open lead can't be left without one. A date past a Hot or Warm lead's window needs a cooler
+  // answer: `interest` may step it down (Hot to Interested or Maybe later, Warm to Maybe later).
   api.post('/leads/:id/followup', requireUser, (req, res) => {
     const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
-    const fu = parseFollowup(req.body || {}, today);
-    const reason = str(req.body?.reason, 300);
+    const body = req.body || {};
+    const fu = parseFollowup(body, today);
+    const reason = str(body.reason, 300);
+    const open = !DONE_STATUSES.includes(lead.status);
+    if (open && !fu.next_followup_date) {
+      throw new HttpError(400, lead.status === 'converted' ? 'Pick the setup date.' : 'Pick the next follow-up date.');
+    }
+    if (lead.status === 'converted' && !fu.next_followup_time) throw new HttpError(400, 'Pick the setup time.');
+    const temp = U.temperature(lead, today);
+    let interest = null;
+    if (body.interest) {
+      const allowed = temp === 'hot' ? ['interested', 'maybe'] : temp === 'warm' ? ['maybe'] : [];
+      if (!allowed.includes(body.interest)) throw new HttpError(400, 'That answer can only step a Hot or Warm lead down.');
+      interest = body.interest;
+    }
+    if (open) {
+      const now = interest ? { status: lead.status, interest, interest_date: today } : lead;
+      checkWindow(now, fu.next_followup_date, today, { reschedule: true });
+    }
     const when = (d, t) => U.prettyDate(d) + (t ? ` ${U.prettyTime(t)}` : '');
     const from = lead.next_followup_date ? `from ${when(lead.next_followup_date, lead.next_followup_time)} ` : '';
-    const comment = fu.next_followup_date
-      ? `${from ? `Follow-up moved ${from}to` : 'Follow-up set for'} ${when(fu.next_followup_date, fu.next_followup_time)}${reason ? ': ' + reason : ''}`
-      : `Follow-up cancelled${reason ? ': ' + reason : ''}`;
+    const what = lead.status === 'converted' ? 'Setup' : 'Follow-up';
+    const comment =
+      (fu.next_followup_date
+        ? `${from ? `${what} moved ${from}to` : `${what} set for`} ${when(fu.next_followup_date, fu.next_followup_time)}`
+        : `${what} cancelled`) +
+      (interest ? `. Now ${INTEREST_LABELS[interest]}` : '') +
+      (reason ? `: ${reason}` : '');
     db.transaction(() =>
       recordInteraction(lead, req.user.id, {
         kind: 'note',
@@ -1155,6 +1284,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
         met_name: null,
         comment,
         status_after: null,
+        interest,
         ...fu,
         latitude: null,
         longitude: null,
@@ -1166,12 +1296,16 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
   // =========================================================
   // Dashboard & plan
   // =========================================================
-  function followupList(scope, cond, params) {
+  // Setups first, then Hot, then Warm, then the rest; by date and time within each.
+  const rankSql = (today) =>
+    `CASE WHEN l.status = 'converted' THEN 0 ELSE CASE ${U.temperatureSql(today)} WHEN 'hot' THEN 1 WHEN 'warm' THEN 2 ELSE 3 END END`;
+
+  function followupList(scope, cond, params, today = U.today()) {
     return db
       .prepare(
         `SELECT ${LEAD_COLS}, ${LAST_COMMENT} FROM leads l JOIN users u ON u.id = l.owner_id
          WHERE ${scope.sql} AND ${cond}
-         ORDER BY ${FOLLOWUP_ORDER}`
+         ORDER BY ${rankSql(today)}, ${FOLLOWUP_ORDER}`
       )
       .all(...scope.params, ...params);
   }
@@ -1206,22 +1340,23 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const scope = leadScope(req);
     const owner = ownerFilter(req);
 
-    // Overdue splits in two: recent ones to update, and leads gone cold (due 30+ days ago, still open).
+    // Overdue splits in two: recent ones to update, and "Lost touch" (due 30+ days ago, still before Setup).
+    // (`cold` in the reply is that list, not Cold leads.)
     const coldSql = `l.next_followup_date < ? AND l.status IN ('${COLD_STAGES.join("', '")}')`;
     const coldBefore = U.addDays(today, -COLD_DAYS);
-    const overdue = followupList(scope, `l.next_followup_date < ? AND NOT (${coldSql})`, [today, coldBefore]);
-    const cold = followupList(scope, coldSql, [coldBefore]);
+    const overdue = followupList(scope, `l.next_followup_date < ? AND NOT (${coldSql})`, [today, coldBefore], today);
+    const cold = followupList(scope, coldSql, [coldBefore], today);
     // Open leads with no next step at all: nobody will be reminded about them.
     const noNextWhere = `${scope.sql} AND l.next_followup_date IS NULL AND l.status NOT IN ('${DONE_STATUSES.join("', '")}')`;
     const noNextCount = db.prepare(`SELECT COUNT(*) AS n FROM leads l WHERE ${noNextWhere}`).get(...scope.params).n;
     const noNext = db
       .prepare(
         `SELECT ${LEAD_COLS}, ${LAST_COMMENT} FROM leads l JOIN users u ON u.id = l.owner_id
-         WHERE ${noNextWhere} ORDER BY COALESCE(l.last_contact_date, l.created_date), l.id LIMIT 5`
+         WHERE ${noNextWhere} ORDER BY l.status = 'converted' DESC, COALESCE(l.last_contact_date, l.created_date), l.id LIMIT 5`
       )
       .all(...scope.params);
-    const dueToday = followupList(scope, 'l.next_followup_date = ?', [today]);
-    const dueTomorrow = followupList(scope, 'l.next_followup_date = ?', [tomorrow]);
+    const dueToday = followupList(scope, 'l.next_followup_date = ?', [today], today);
+    const dueTomorrow = followupList(scope, 'l.next_followup_date = ?', [tomorrow], today);
     const nextDays = db
       .prepare(
         `SELECT l.next_followup_date AS date, COUNT(*) AS n FROM leads l
@@ -1319,8 +1454,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const days = Math.min(Math.max(Number(req.query.days) || 14, 1), 62);
     const to = U.addDays(from, days - 1);
     const scope = leadScope(req);
-    const items = followupList(scope, 'l.next_followup_date BETWEEN ? AND ?', [from, to]);
-    const overdue = from <= today ? followupList(scope, 'l.next_followup_date < ?', [today]) : [];
+    const items = followupList(scope, 'l.next_followup_date BETWEEN ? AND ?', [from, to], today);
+    const overdue = from <= today ? followupList(scope, 'l.next_followup_date < ?', [today], today) : [];
     const byDate = [];
     for (let i = 0; i < days; i++) {
       const date = U.addDays(from, i);
@@ -1503,7 +1638,10 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     ['outlets', 'Outlets', 'number', 8],
     ['status', 'Status', 'text', 16],
     ['stage_since', 'In stage since', 'date', 13],
-    ['quote_amount', 'Quotation amount (Rs)', 'money', 14],
+    ['rating', 'Hot / Warm / Cold', 'text', 10],
+    ['customer_said', 'Customer said', 'text', 14],
+    ['interest_date', 'Said on', 'date', 13],
+    ['quote_amount', 'Amount (Rs)', 'money', 14],
     ['lost_reason', 'Not interested reason', 'text', 22],
     ['city', 'City', 'text', 14],
     ['area', 'Area', 'text', 16],
@@ -1536,7 +1674,12 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
          WHERE ${scope.sql} ORDER BY l.created_at`
       )
       .all(...scope.params);
-    for (const r of rows) r.status = stageLabel(r.status);
+    const today = U.today();
+    for (const r of rows) {
+      r.rating = TEMP_LABELS[U.temperature(r, today)] || null;
+      r.customer_said = INTEREST_LABELS[r.interest] || null;
+      r.status = stageLabel(r.status);
+    }
     return rows;
   }
 
@@ -1575,7 +1718,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const visits = db
       .prepare(
         `SELECT i.date, i.kind, l.business_name, l.city, l.area, i.met_with, i.met_name, i.demo, i.comment,
-           i.status_after, i.next_followup_date, i.next_followup_type, u.name AS by_name, i.lead_id
+           i.status_after, i.interest, i.next_followup_date, i.next_followup_type, u.name AS by_name, i.lead_id
          FROM interactions i JOIN leads l ON l.id = i.lead_id JOIN users u ON u.id = i.user_id
          WHERE ${scope.sql} ORDER BY i.date, i.id`
       )
@@ -1597,6 +1740,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
           { header: 'Met', type: 'text', width: 10 },
           { header: 'Name of person met', type: 'text', width: 18 },
           { header: 'Demo', type: 'text', width: 10 },
+          { header: 'Customer said', type: 'text', width: 14 },
           { header: 'Comment', type: 'text', width: 50 },
           { header: 'Stage after', type: 'text', width: 16 },
           { header: 'Next follow-up', type: 'date', width: 13 },
@@ -1613,6 +1757,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
           MET_LABELS[v.met_with] || v.met_with,
           v.met_name,
           v.demo === 'done' ? 'Done' : v.demo === 'not_done' ? 'Not done' : null,
+          INTEREST_LABELS[v.interest] || null,
           v.comment,
           stageLabel(v.status_after),
           v.next_followup_date,

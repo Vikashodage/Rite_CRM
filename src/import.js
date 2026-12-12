@@ -104,12 +104,12 @@ function registerImport(api, { db, q, audit, requireAdmin, parseLead, snapPlace,
     const insertLead = db.prepare(
       `INSERT INTO leads (id, owner_id, business_name, business_type, outlets, status, city, area, sub_area, address,
          owner_name, owner_mobile, manager_name, manager_mobile, staff_name, staff_mobile, business_mobile, quote_amount,
-         lost_reason, stage_since, last_contact_date, next_followup_date, next_followup_type, created_by, created_date,
-         created_at, updated_at, import_id)
+         lost_reason, stage_since, last_contact_date, next_followup_date, next_followup_type, interest, interest_date,
+         created_by, created_date, created_at, updated_at, import_id)
        VALUES (${NEXT_LEAD_ID}, @owner_id, @business_name, @business_type, @outlets, @status, @city, @area, @sub_area, @address,
          @owner_name, @owner_mobile, @manager_name, @manager_mobile, @staff_name, @staff_mobile, @business_mobile, @quote_amount,
-         @lost_reason, @stage_since, @last_contact_date, @next_followup_date, @next_followup_type, @created_by, @created_date,
-         @now, @now, @import_id)`
+         @lost_reason, @stage_since, @last_contact_date, @next_followup_date, @next_followup_type, @interest, @interest_date,
+         @created_by, @created_date, @now, @now, @import_id)`
     );
     const blank = Object.fromEntries(
       ['business_type', 'outlets', 'city', 'area', 'sub_area', 'address', 'owner_name', 'owner_mobile', 'manager_name',
@@ -129,6 +129,9 @@ function registerImport(api, { db, q, audit, requireAdmin, parseLead, snapPlace,
           last_contact_date: r.last_contact_date,
           next_followup_date: r.next_followup_date,
           next_followup_type: r.next_followup_date ? 'visit' : null,
+          // A rating in the sheet counts from the last visit it gives, so an old "Hot" has already cooled.
+          interest: r.interest || null,
+          interest_date: r.interest ? r.last_contact_date || today : null,
           created_by: req.user.id,
           created_date: today,
           now,
@@ -139,7 +142,7 @@ function registerImport(api, { db, q, audit, requireAdmin, parseLead, snapPlace,
             lead_id: info.lastInsertRowid, user_id: req.user.id, kind: 'note', date: today, met_with: null, met_name: null,
             comment: r.comment, status_after: null, status_from: r.lead.status, next_followup_date: r.next_followup_date,
             next_followup_time: null, next_followup_type: r.next_followup_date ? 'visit' : null, next_followup_note: null,
-            quote_amount: null, lost_reason: null, latitude: null, longitude: null, demo: null, created_at: now,
+            quote_amount: null, lost_reason: null, latitude: null, longitude: null, demo: null, interest: null, created_at: now,
           });
         }
       }

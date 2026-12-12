@@ -38,6 +38,8 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       visits: 0, calls: 0, days_active: 0, new_leads: 0,
       moved: Object.fromEntries([...PATH.slice(1), 'not_interested'].map((s) => [s, 0])),
       won: 0, won_value: 0, open_quotes: 0, open_value: 0, demos: 0, demo_won: 0,
+      temp: { hot: 0, warm: 0, cold: 0, none: 0 }, hot_said: 0, hot_won: 0,
+      followups: { on_time: 0, late: 0, not_done: 0 }, setups_scheduled: 0, setups_done: 0,
     });
     const people = new Map();
     const person = (id) => {
@@ -89,7 +91,7 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       if (r.stage in person(r.uid).moved) person(r.uid).moved[r.stage] = r.n;
     }
 
-    // Won: moved from an open stage to Converted or Onboarded in the range.
+    // Won: moved from an open stage to Setup or Converted ('converted', 'onboarded') in the range.
     const wonList = `('${WON.join("', '")}')`;
     for (const r of db
       .prepare(
@@ -162,6 +164,139 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       if (r.status === 'not_interested') funnel.not_interested++;
     }
 
+    // ---------- Hot, Warm, Cold ----------
+    // Each salesperson's open leads before Setup, by badge today.
+    const temps = { hot: 0, warm: 0, cold: 0, none: 0 };
+    for (const r of db
+      .prepare(
+        `SELECT l.owner_id AS uid, COALESCE(${U.temperatureSql(today)}, 'none') AS t, COUNT(*) AS n FROM leads l
+         WHERE l.status IN ('${U.TEMP_STAGES.join("', '")}') ${byOwner} GROUP BY 1, 2`
+      )
+      .all(p)) {
+      const x = person(r.uid);
+      x.temp[r.t] += r.n;
+      temps[r.t] += r.n;
+    }
+
+    // The whole story of each lead that matters below, oldest first.
+    const story = (cond) => {
+      const byLead = new Map();
+      for (const i of db
+        .prepare(
+          `SELECT i.lead_id, i.kind, i.date, i.id, i.interest, i.status_from, i.status_after, i.next_followup_date,
+             l.owner_id, l.status AS lead_status, l.business_name
+           FROM interactions i JOIN leads l ON l.id = i.lead_id
+           WHERE i.lead_id IN (SELECT lead_id FROM interactions WHERE ${cond}) ${byOwner}
+           ORDER BY i.lead_id, i.date, i.id`
+        )
+        .all(p)) {
+        if (!byLead.has(i.lead_id)) byLead.set(i.lead_id, []);
+        byLead.get(i.lead_id).push(i);
+      }
+      return byLead;
+    };
+    const isWin = (i) => WON.includes(i.status_after) && !WON.includes(U.stageKey(i.status_from));
+
+    // "Ready to buy" said in the range: how many of those leads were won within the week (7 days).
+    const hotWon = { said: 0, won_in_week: 0 };
+    for (const list of story(`interest = 'ready' AND date BETWEEN @from AND @to`).values()) {
+      const first = list.find((i) => i.interest === 'ready' && i.date >= from && i.date <= to);
+      if (!first) continue;
+      const x = person(list[0].owner_id);
+      hotWon.said++;
+      x.hot_said++;
+      const end = U.addDays(first.date, U.HOT_DAYS - 1);
+      if (list.some((i) => isWin(i) && i.date >= first.date && i.date <= end)) {
+        hotWon.won_in_week++;
+        x.hot_won++;
+      }
+    }
+
+    // Said "Ready to buy" three times or more and still not won: worth a closer look.
+    const hotAgain = db
+      .prepare(
+        `SELECT l.id, l.business_name, l.status, u.name AS salesperson, COUNT(*) AS times, MAX(i.date) AS last
+         FROM interactions i JOIN leads l ON l.id = i.lead_id JOIN users u ON u.id = l.owner_id
+         WHERE i.interest = 'ready' AND l.status NOT IN ('${WON.join("', '")}') ${byOwner}
+         GROUP BY l.id HAVING COUNT(*) >= 3 ORDER BY times DESC, last DESC LIMIT 20`
+      )
+      .all(p);
+
+    /*
+     * Follow-ups due in the range: done on time (a visit or call on or before the day), late (after
+     * it, or the date was moved once the day had passed), or not done yet. Moving a date before it
+     * is due just replans it. Grouped by salesperson and by the badge the lead had on the day.
+     */
+    const onTime = { on_time: 0, late: 0, not_done: 0, by_temp: {} };
+    const tally = (uid, badgeOnDay, what) => {
+      onTime[what]++;
+      const b = (onTime.by_temp[badgeOnDay] = onTime.by_temp[badgeOnDay] || { on_time: 0, late: 0, not_done: 0 });
+      b[what]++;
+      person(uid).followups[what]++;
+    };
+    for (const list of story(`next_followup_date BETWEEN @from AND @to`).values()) {
+      let plan = null;
+      let said = { interest: null, interest_date: null };
+      let status = null;
+      const close = (what) => {
+        if (plan && plan.date >= from && plan.date <= to) tally(list[0].owner_id, plan.badge, what);
+        plan = null;
+      };
+      for (const i of list) {
+        status = U.stageKey(i.status_after || i.status_from || status);
+        if (i.kind !== 'note') {
+          if (plan) close(i.date <= plan.date ? 'on_time' : 'late');
+        } else if (plan && i.next_followup_date !== plan.date) {
+          // Moved or cleared: late if the day had already passed, else just replanned.
+          if (i.date > plan.date) close('late');
+          else plan = null;
+        }
+        if (i.interest) said = { interest: i.interest, interest_date: i.date };
+        if (i.next_followup_date && (!plan || plan.date !== i.next_followup_date)) {
+          const lead = { status, ...said };
+          const badgeOnDay = status === 'converted' ? 'setup' : U.temperature(lead, i.next_followup_date) || 'none';
+          plan = { date: i.next_followup_date, badge: badgeOnDay };
+        }
+        if (!i.next_followup_date && (i.kind !== 'note' || i.status_after)) plan = null;
+      }
+      if (plan && plan.date < today) close('not_done');
+    }
+
+    // ---------- Setups ----------
+    // Scheduled: moved to (or added at) Setup in the range. Done: moved on to Converted in the range, and how
+    // many days that took. Pushed: setups whose date was moved twice or more (those still at Setup).
+    const setups = { scheduled: 0, done: 0, avg_days: null, pushed: [] };
+    const doneDays = [];
+    for (const list of story(`status_after IN ('converted', 'onboarded') AND date BETWEEN @from AND @to`).values()) {
+      let since = null;
+      for (const [k, i] of list.entries()) {
+        const to_ = i.status_after;
+        // A lead added straight at Setup (its first visit) counts as a setup scheduled too.
+        if (to_ === 'converted' && (k === 0 || U.stageKey(i.status_from) !== 'converted')) {
+          since = i.date;
+          if (i.date >= from && i.date <= to) {
+            setups.scheduled++;
+            person(list[0].owner_id).setups_scheduled++;
+          }
+        }
+        if (to_ === 'onboarded' && i.status_from !== 'onboarded' && i.date >= from && i.date <= to) {
+          setups.done++;
+          person(list[0].owner_id).setups_done++;
+          if (since) doneDays.push(U.daysBetween(since, i.date));
+        }
+      }
+    }
+    if (doneDays.length) setups.avg_days = Math.round((doneDays.reduce((a, n) => a + n, 0) / doneDays.length) * 10) / 10;
+    setups.pushed = db
+      .prepare(
+        `SELECT l.id, l.business_name, u.name AS salesperson, l.next_followup_date, COUNT(*) AS times FROM interactions i
+         JOIN leads l ON l.id = i.lead_id JOIN users u ON u.id = l.owner_id
+         WHERE l.status = 'converted' AND i.kind = 'note' AND i.status_after IS NULL AND i.status_from = 'converted'
+           AND i.next_followup_date IS NOT NULL AND i.date >= l.stage_since ${byOwner}
+         GROUP BY l.id HAVING COUNT(*) >= 2 ORDER BY times DESC, l.business_name LIMIT 20`
+      )
+      .all(p);
+
     const lostReasons = db
       .prepare(
         `SELECT COALESCE(i.lost_reason, 'No reason given') AS reason, COUNT(DISTINCT i.lead_id) AS n
@@ -203,6 +338,11 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       funnel,
       demo_effect: demoEffect,
       lost_reasons: lostReasons,
+      temps,
+      hot_won: hotWon,
+      hot_again: hotAgain,
+      followups: onTime,
+      setups,
     };
   }
 
@@ -220,6 +360,17 @@ function registerReports(api, { db, requireUser, ownerFilter }) {
       ['Quotations sent', (x) => x.moved.quotation_sent],
       ['Demos given', (x) => x.demos],
       ['Leads won after their demo', (x) => x.demo_won],
+      ['Hot now', (x) => x.temp.hot],
+      ['Warm now', (x) => x.temp.warm],
+      ['Cold now', (x) => x.temp.cold],
+      ['Not rated now', (x) => x.temp.none],
+      ['Said Ready to buy', (x) => x.hot_said],
+      ['Won within the week', (x) => x.hot_won],
+      ['Follow-ups on time', (x) => x.followups.on_time],
+      ['Follow-ups late', (x) => x.followups.late],
+      ['Follow-ups not done', (x) => x.followups.not_done],
+      ['Setups scheduled', (x) => x.setups_scheduled],
+      ['Setups done', (x) => x.setups_done],
       ['Won', (x) => x.won],
       ['Won value (Rs)', (x) => x.won_value],
       ['Not interested', (x) => x.moved.not_interested],

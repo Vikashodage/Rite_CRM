@@ -3,8 +3,8 @@
 /*
  * Reminders on the phone (Web Push), even when the app is closed.
  *
- *   - Each morning at 09:00 (REMINDER_TIME): how many follow-ups are due today and overdue.
- *     Sent only if there are any. The admin gets the team's numbers.
+ *   - Each morning at 09:00 (REMINDER_TIME): how many follow-ups are due today (how many of them
+ *     are setups, Hot and Warm) and overdue. Sent only if there are any. The admin gets the team's.
  *   - 15 minutes before a follow-up that has a time: "Call at 4:30 pm: Sharma Sweets".
  *
  * Messages go through the phone browser's own push service (Google for Chrome and Android,
@@ -164,15 +164,15 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
     dropFailing: db.prepare('DELETE FROM push_subs WHERE fails >= 20'),
     claim: db.prepare('INSERT OR IGNORE INTO reminders_sent (user_id, key, at) VALUES (?, ?, ?)'),
     prune: db.prepare('DELETE FROM reminders_sent WHERE at < ?'),
-    // Leads gone cold are left out: Home lists them apart, and a daily nag about them helps nobody.
-    dueMine: db.prepare(`SELECT business_name, next_followup_date, next_followup_time, next_followup_type FROM leads
+    // "Lost touch" leads are left out: Home lists them apart, and a daily nag about them helps nobody.
+    dueMine: db.prepare(`SELECT business_name, next_followup_date, next_followup_time, next_followup_type, status,
+        interest, interest_date FROM leads
       WHERE owner_id = @owner AND next_followup_date <= @today AND NOT ${NOT_COLD}
       ORDER BY next_followup_date, next_followup_time IS NULL, next_followup_time, id`),
-    dueTeam: db.prepare(`SELECT u.name, SUM(l.next_followup_date = @today) AS today, SUM(l.next_followup_date < @today) AS late
-      FROM leads l JOIN users u ON u.id = l.owner_id WHERE l.next_followup_date <= @today AND NOT ${NOT_COLD}
-      GROUP BY u.id ORDER BY today + late DESC, u.name`),
+    dueTeam: db.prepare(`SELECT u.id AS owner, u.name, l.next_followup_date, l.status, l.interest, l.interest_date
+      FROM leads l JOIN users u ON u.id = l.owner_id WHERE l.next_followup_date <= @today AND NOT ${NOT_COLD}`),
     timed: db.prepare(`SELECT l.id, l.owner_id, l.business_name, l.next_followup_time AS time, l.next_followup_type AS type,
-        l.next_followup_note AS note
+        l.next_followup_note AS note, l.status
       FROM leads l JOIN users u ON u.id = l.owner_id
       WHERE l.next_followup_date = ? AND l.next_followup_time IS NOT NULL AND u.active = 1
         AND l.owner_id IN (SELECT user_id FROM push_subs)`),
@@ -213,17 +213,34 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
     return sent;
   }
 
-  const kindWord = (t) => (t === 'call' ? 'Call' : 'Visit');
+  const kindWord = (t, status) => (status === 'converted' ? 'Setup' : t === 'call' ? 'Call' : 'Visit');
+  // Setups first, then Hot, then Warm, then the rest (the same order as Home).
+  const rank = (r, today) => (r.status === 'converted' ? 0 : { hot: 1, warm: 2 }[U.temperature(r, today)] || 3);
+  // "Today: 5 follow-ups (1 setup, 2 hot, 1 warm), 1 overdue"
+  function dayTitle(start, due, late, today) {
+    const n = (k) => due.filter((r) => rank(r, today) === k).length;
+    const parts = [[n(0), 'setup', 'setups'], [n(1), 'hot', 'hot'], [n(2), 'warm', 'warm']]
+      .filter(([c]) => c)
+      .map(([c, one, many]) => `${c} ${c === 1 ? one : many}`);
+    return `${start}: ${due.length} follow-up${due.length === 1 ? '' : 's'}${parts.length ? ` (${parts.join(', ')})` : ''}` +
+      `${late ? `, ${late} overdue` : ''}`;
+  }
 
   function morningMessage(user, today) {
     if (user.role === 'admin') {
       const rows = q.dueTeam.all({ today, cold: U.addDays(today, -U.COLD_DAYS) });
-      const due = rows.reduce((n, r) => n + r.today, 0);
-      const late = rows.reduce((n, r) => n + r.late, 0);
-      if (!due && !late) return null;
+      if (!rows.length) return null;
+      const due = rows.filter((r) => r.next_followup_date === today);
+      const people = new Map();
+      for (const r of rows) {
+        const p = people.get(r.owner) || { name: r.name, n: 0 };
+        p.n++;
+        people.set(r.owner, p);
+      }
+      const byCount = [...people.values()].sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
       return {
-        title: `Team today: ${due} follow-up${due === 1 ? '' : 's'}${late ? `, ${late} overdue` : ''}`,
-        body: rows.map((r) => `${r.name} ${r.today + r.late}`).join(', '),
+        title: dayTitle('Team today', due, rows.length - due.length, today),
+        body: byCount.map((p) => `${p.name} ${p.n}`).join(', '),
         url: '/#/',
         tag: `day-${today}`,
       };
@@ -232,10 +249,17 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
     if (!rows.length) return null;
     const due = rows.filter((r) => r.next_followup_date === today);
     const late = rows.length - due.length;
-    const first = (due.length ? due : rows).slice(0, 3).map((r) =>
-      `${r.business_name} (${kindWord(r.next_followup_type).toLowerCase()}${r.next_followup_time && r.next_followup_date === today ? ` ${U.prettyTime(r.next_followup_time)}` : ''})`);
+    const first = (due.length ? due : rows)
+      .map((r, i) => ({ r, i, k: rank(r, today) }))
+      .sort((a, b) => a.k - b.k || a.i - b.i)
+      .slice(0, 3)
+      .map(({ r }) => {
+        const t = U.temperature(r, today);
+        const time = r.next_followup_time && r.next_followup_date === today ? ` ${U.prettyTime(r.next_followup_time)}` : '';
+        return `${r.business_name} (${t === 'hot' || t === 'warm' ? `${t}, ` : ''}${kindWord(r.next_followup_type, r.status).toLowerCase()}${time})`;
+      });
     return {
-      title: `Today: ${due.length} follow-up${due.length === 1 ? '' : 's'}${late ? `, ${late} overdue` : ''}`,
+      title: dayTitle('Today', due, late, today),
       body: first.join(', ') + (rows.length > first.length ? ` and ${rows.length - first.length} more` : ''),
       url: '/#/',
       tag: `day-${today}`,
@@ -264,7 +288,7 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
       sent += await sendTo(
         l.owner_id,
         {
-          title: `${kindWord(l.type)} at ${U.prettyTime(l.time)}: ${l.business_name}`,
+          title: `${kindWord(l.type, l.status)} at ${U.prettyTime(l.time)}: ${l.business_name}`,
           body: l.note || 'Tap to open the lead.',
           url: `/#/leads/${l.id}`,
           tag: `lead-${l.id}`,
