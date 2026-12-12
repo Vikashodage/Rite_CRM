@@ -1188,8 +1188,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 .legend { list-style: none; margin: 0 0 14px; padding: 0; display: flex; gap: 18px; font-size: .9rem; }
 .legend li { display: flex; align-items: center; gap: 6px; }
 .key { width: 12px; height: 12px; border-radius: 3px; }
-.k-visit, .b-visit { background: var(--ink); }
-.k-call, .b-call { background: var(--call); }
+/* .key only: lead history items also carry k-visit / k-call. */
+.key.k-visit, .b-visit { background: var(--ink); }
+.key.k-call, .b-call { background: var(--call); }
 .chart-body { display: grid; grid-template-columns: 30px 1fr; height: 180px; }
 .y-axis { position: relative; }
 .y-axis span { position: absolute; right: 8px; transform: translateY(50%); font-size: .75rem; line-height: 1; color: var(--muted); font-variant-numeric: tabular-nums; }
