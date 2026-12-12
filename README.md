@@ -159,6 +159,8 @@ Example with Railway:
 4. Generate a domain and open it. Log in as `admin` (use the admin login link under the button), then change the password from **My account**.
 5. Your own address, such as `crm.yourcompany.com`: **Settings → Networking → Custom domain**. Railway shows a CNAME and a TXT record; add both at whoever runs your domain's DNS. HTTPS is issued automatically once they resolve.
 
+Each push to the connected branch deploys on its own. That needs Railway's GitHub app to have access to the repo, and the repo picked from Railway's list (**Settings → Source**), not typed: a name typed in different capitals (`owner/repo` for `Owner/Repo`) still deploys by hand but never on a push.
+
 The volume can be attached to one running copy at a time, so each deploy has a few seconds of downtime. Visits, calls, new leads and stage moves saved in those seconds wait on the phone and go through on their own.
 
 The Dockerfile works on any Docker host (a ₹500–1,000/month VPS is enough for a team of 20). Mount a volume at `/data`.
