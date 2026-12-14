@@ -336,7 +336,6 @@
   // The main path, shown as a progress bar on each lead. "Not interested" sits outside it.
   const FLOW = STAGES.slice(0, 5);
   // A new lead can't start as Converted: that comes after Setup.
-  const NEW_STAGES = STAGES.filter((s) => s !== 'onboarded');
   const LABEL = {
     kind: { visit: 'Visit', call: 'Call', note: 'Note' },
     met: { owner: 'Owner', manager: 'Manager', staff: 'Staff', other: 'Someone else' },
@@ -851,8 +850,11 @@
     return null;
   }
 
+  // A follow-up without a time asked for gets this one; they can change it or pick Any time.
+  const DEFAULT_FU_TIME = '11:00';
   function followupBlock(values = {}) {
     const t = today();
+    const timeNow = values.next_followup_time === undefined ? DEFAULT_FU_TIME : values.next_followup_time || '';
     const quick = [
       ['0', 'Later today'],
       ['1', 'Tomorrow'],
@@ -871,9 +873,9 @@
       <div data-fu-date hidden>${field('Date', html`<input class="input" type="date" name="next_followup_date" min="${t}" value="${values.next_followup_date || ''}">`)}</div>
       <div data-fu-rest>
         <div class="row-2 fu-when">
-          <label class="field"><span class="label">Time <span class="req" aria-hidden="true" data-fu-time-req hidden>*</span></span><select class="input" name="next_followup_time">
+          <label class="field"><span class="label">Time <span class="req" aria-hidden="true" data-fu-time-req hidden>*</span></span><select class="input" name="next_followup_time" data-default="${timeNow}">
             <option value="" data-any-time>Any time</option>
-            ${[...new Set([...FOLLOWUP_HOURS, ...(values.next_followup_time ? [values.next_followup_time] : [])])].sort().map((v) => html`<option value="${v}" ${new Raw(v === values.next_followup_time ? 'selected' : '')}>${fmtTime(v)}</option>`)}
+            ${[...new Set([...FOLLOWUP_HOURS, ...(timeNow ? [timeNow] : [])])].sort().map((v) => html`<option value="${v}" ${new Raw(v === timeNow ? 'selected' : '')}>${fmtTime(v)}</option>`)}
           </select></label>
           <div class="field" data-fu-type><span class="label">Visit or call</span>${seg('next_followup_type', [['visit', 'Visit'], ['call', 'Call']], values.next_followup_type || 'visit')}</div>
         </div>
@@ -909,6 +911,8 @@
     const rest = qs('[data-fu-rest]', box);
     const chips = qsa('input[name="fu_quick"]', box);
     const QUICK = chips.map((r) => r.value).filter((v) => /^\d+$/.test(v));
+    let timeChosen = false;
+    time.addEventListener('change', () => { timeChosen = true; });
     // A date that none of the quick choices gives (a restored draft, say) shows as "Pick a date".
     const pickFromDate = () => {
       if (!date.value) return;
@@ -937,6 +941,8 @@
       // Later today: only the hours still ahead.
       const hourNow = new Date().getHours();
       [...time.options].forEach((o) => { o.disabled = !!o.value && date.value === today() && Number(o.value.slice(0, 2)) <= hourNow; });
+      // The default time comes back on another day unless they chose a time themselves.
+      if (!none && !timeChosen && !time.value && time.dataset.default && date.value && date.value !== today()) time.value = time.dataset.default;
       if (time.selectedOptions[0] && time.selectedOptions[0].disabled) time.value = '';
       const type = form.elements.next_followup_type.value;
       // The Hot / Warm window: say it, and say at once when the date is past it.
@@ -1010,6 +1016,13 @@
       ${stages.map((st) => html`<label ${new Raw(st === 'not_interested' ? 'hidden' : '')}><input type="radio" name="status" value="${st}" ${new Raw(st === checked ? 'checked' : '')}><span>${LABEL.status[st]}</span></label>`)}
     </div></div>`;
   }
+  // A new lead starts In follow-up ("What to do next" says what they asked for); tapping Not
+  // interested closes it. Other stages are moved to from the lead page.
+  function newLeadStage() {
+    return html`<div data-stage-row data-stage-fixed hidden>
+      <input type="radio" name="status" value="interested" checked><input type="radio" name="status" value="not_interested">
+    </div>`;
+  }
   /** Ties the answer to the stage and suggests a follow-up. Returns the lead as saving would leave it. */
   function bindSaid(form, { dateName = 'date' } = {}) {
     const el = form.elements;
@@ -1025,7 +1038,7 @@
     const sync = () => {
       const st = el.status.value;
       row.hidden = st === 'converted' || st === 'onboarded';
-      stageRow.hidden = el.said.value === 'no';
+      if (!('stageFixed' in stageRow.dataset)) stageRow.hidden = el.said.value === 'no';
     };
     qsa('input[name="said"]', form).forEach((r) =>
       r.addEventListener('change', () => {
@@ -1265,8 +1278,13 @@
       return p;
     };
 
-    const dueChips = [['', 'All'], ['overdue', 'Overdue'], ['today', 'Today'], ['tomorrow', 'Tomorrow'], ['week', 'Next 7 days'], ['none', 'No follow-up']];
     const opt = (v, label, cur) => html`<option value="${v}" ${new Raw(v === cur ? 'selected' : '')}>${label}</option>`;
+    // Follow-up dates are planned on Plan; a link from Home may still ask for them here.
+    const DUE_LABEL = { overdue: 'Overdue', today: 'Due today', tomorrow: 'Due tomorrow', week: 'Due in the next 7 days', none: 'No follow-up' };
+    const SORTS = [['recent', 'Recent'], ['hot', 'Hottest first'], ['followup', 'By follow-up date'], ['outlets', 'Most outlets'], ['amount', 'Highest quotation'], ['stuck', 'Longest in stage'], ['name', 'A–Z'], ['created', 'Newest']];
+    const SORT_LABEL = Object.fromEntries(SORTS);
+    const stageChoices = [['', 'All'], ...GROUPS.map((g) => [g[0], g[1]]), ...(STAGES.includes(f.status) && !groupStages(f.status) ? [[f.status, LABEL.status[f.status]]] : f.status === 'open' ? [['open', 'Open']] : [])];
+    const stageName = (v) => (stageChoices.find((x) => x[0] === v) || [v, LABEL.status[v] || v])[1];
 
     shell({
       title: 'Leads',
@@ -1277,27 +1295,44 @@
           <summary class="section-head"><span>Pipeline</span><span class="small muted" data-pipe-sum></span></summary>
           <div data-pipe-body><p class="empty">Loading…</p></div>
         </details>
-        <form class="toolbar" id="filters" role="search">
-          <label class="search"><span class="sr-only">Search</span><input class="input" type="search" name="q" value="${f.q}" placeholder="Search shop, person, area or number" autocomplete="off"></label>
-          ${isAdmin() ? html`<label><span class="sr-only">City</span><select class="input" name="city">
-            ${opt('', 'All cities', f.city)}${(state.meta.cities || []).map((c) => opt(c, c, f.city))}
-          </select></label>` : ''}
-          <label><span class="sr-only">Area</span><select class="input" name="area">
-            ${opt('', 'All areas', f.area)}${[...new Set((state.meta.areas || []).map((a) => a.area))].sort().map((a) => opt(a, a, f.area))}
-          </select></label>
-          <label><span class="sr-only">Sort</span><select class="input" name="sort">
-            ${opt('recent', 'Recent', f.sort)}${opt('hot', 'Hottest first', f.sort)}${opt('followup', 'By follow-up', f.sort)}${opt('outlets', 'Most outlets', f.sort)}${opt('amount', 'Highest quotation', f.sort)}${opt('stuck', 'Longest in stage', f.sort)}${opt('name', 'A–Z', f.sort)}${opt('created', 'Newest', f.sort)}
-          </select></label>
+        <form id="filters" role="search" novalidate>
+          <div class="toolbar lead-find">
+            <div class="search-wrap">
+              <label class="search"><span class="sr-only">Search</span><input class="input" type="search" name="q" value="${f.q}" placeholder="Search shop, person or number" autocomplete="off" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false"></label>
+              <div class="suggest" id="suggest" hidden></div>
+            </div>
+            <button type="button" class="btn secondary filter-btn" data-filter-toggle aria-expanded="false" aria-controls="filter-panel">Filter <span class="filter-n" data-filter-n></span></button>
+          </div>
+          <div class="filter-panel" id="filter-panel" hidden>
+            <div class="field"><span class="label">Stage</span>
+              <div class="stage-tabs is-wrap" role="group" aria-label="Stage">
+                ${stageChoices.map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
+              </div>
+            </div>
+            <div class="field"><span class="label">Hot, Warm or Cold</span>
+              <div class="chip-wrap"><button type="button" class="chip t-none" data-temp="none" aria-pressed="${f.temp === 'none'}">Not rated yet<span class="n" data-temp-count="none"></span></button></div>
+            </div>
+            <div class="row-2">
+              ${isAdmin() ? html`<label class="field"><span class="label">City</span><select class="input" name="city">
+                ${opt('', 'All cities', f.city)}${(state.meta.cities || []).map((c) => opt(c, c, f.city))}
+              </select></label>` : ''}
+              <label class="field"><span class="label">Area</span><select class="input" name="area">
+                ${opt('', 'All areas', f.area)}${[...new Set((state.meta.areas || []).map((a) => a.area))].sort().map((a) => opt(a, a, f.area))}
+              </select></label>
+            </div>
+            <label class="field"><span class="label">Sort by</span><select class="input" name="sort">
+              ${SORTS.map(([v, l]) => opt(v, l, f.sort))}
+            </select></label>
+            <div class="panel-actions">
+              <button type="button" class="linkish" data-clear>Clear all</button>
+              <button type="button" class="btn" data-filter-done>Show leads</button>
+            </div>
+          </div>
         </form>
-        <div class="stage-tabs" role="group" aria-label="Stage">
-          ${[['', 'All'], ...GROUPS.map((g) => [g[0], g[1]]), ...(STAGES.includes(f.status) && !groupStages(f.status) ? [[f.status, LABEL.status[f.status]]] : f.status === 'open' ? [['open', 'Open']] : [])].map(([v, label]) => html`<button type="button" class="stage-tab s-${v || 'all'}" data-stage="${v}" aria-pressed="${f.status === v}"><span class="l">${label}</span><span class="n" data-count="${v}"></span></button>`)}
-        </div>
         <div class="chips temp-chips" role="group" aria-label="Hot, Warm or Cold">
-          ${[['', 'Any'], ['hot', 'Hot'], ['warm', 'Warm'], ['cold', 'Cold'], ['none', 'Not rated']].map(([v, l]) => html`<button type="button" class="chip ${v ? `t-${v}` : ''}" data-temp="${v}" aria-pressed="${f.temp === v}">${l}<span class="n" data-temp-count="${v}"></span></button>`)}
+          ${[['', 'All'], ['hot', 'Hot'], ['warm', 'Warm'], ['cold', 'Cold']].map(([v, l]) => html`<button type="button" class="chip ${v ? `t-${v}` : ''}" data-temp="${v}" aria-pressed="${f.temp === v}">${l}<span class="n" data-temp-count="${v}"></span></button>`)}
         </div>
-        <div class="chips" role="group" aria-label="Follow-up">
-          ${dueChips.map(([v, l]) => html`<button type="button" class="chip" data-due="${v}" aria-pressed="${f.due === v}">${l}</button>`)}
-        </div>
+        <div class="active-filters" data-active hidden></div>
         <div id="leads-results" aria-live="polite"><p class="empty">Loading…</p></div>`,
     });
 
@@ -1320,6 +1355,23 @@
     pipeFold.addEventListener('toggle', loadPipe);
     loadPipe();
 
+    // What is set inside Filter, shown as chips under the badges so nothing is hidden by surprise.
+    const activeList = () => [
+      f.status && ['status', stageName(f.status)],
+      f.temp === 'none' && ['temp', 'Not rated yet'],
+      f.city && ['city', f.city],
+      f.area && ['area', f.area],
+      f.due && ['due', DUE_LABEL[f.due] || f.due],
+      f.sort && f.sort !== 'recent' && ['sort', `Sorted: ${SORT_LABEL[f.sort] || f.sort}`],
+    ].filter(Boolean);
+    const showActive = () => {
+      const list = activeList();
+      const box = qs('[data-active]');
+      box.hidden = !list.length;
+      box.innerHTML = toHtml(html`${list.map(([k, label]) => html`<button type="button" class="chip is-set" data-unset="${k}" aria-label="Remove ${label}">${label}<span class="x" aria-hidden="true">×</span></button>`)}${list.length > 1 ? html`<button type="button" class="linkish" data-clear>Clear all</button>` : ''}`);
+      qs('[data-filter-n]').textContent = list.length ? String(list.length) : '';
+    };
+
     async function refresh() {
       const my = ++seq;
       offset = 0;
@@ -1332,9 +1384,10 @@
       qsa('[data-count]').forEach((el) => { el.textContent = el.dataset.count ? countOf(el.dataset.count) : all; });
       const tc = data.temp_counts || {};
       qsa('[data-temp-count]').forEach((el) => { el.textContent = el.dataset.tempCount ? String(tc[el.dataset.tempCount] || 0) : ''; });
+      qs('[data-filter-done]').textContent = `Show ${plural(data.total, 'lead')}`;
       const filtered = f.q || f.status || f.city || f.area || f.due || f.temp;
       box.innerHTML = toHtml(html`
-        <p class="pad small muted">${plural(data.total, 'lead')}</p>
+        <p class="pad small muted">${plural(data.total, 'lead')}${f.q ? ` matching “${f.q}”` : ''}</p>
         ${data.leads.length ? ledger(data.leads) : html`<p class="empty">${filtered ? 'No leads match these filters.' : 'No leads yet.'} <a href="#/leads/new">Add a lead</a></p>`}
         <div class="more-btn">${data.total > limit ? html`<button class="btn secondary" type="button" id="more">Show more</button>` : ''}</div>`);
       on('#more', 'click', async (e) => {
@@ -1351,42 +1404,90 @@
     }
 
     // Filters update the address (so Back keeps them) without re-drawing the page.
+    const form = qs('#filters');
+    const syncControls = () => {
+      qsa('[data-stage]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.stage === f.status)));
+      qsa('[data-temp]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.temp === f.temp)));
+      ['city', 'area'].forEach((n) => { if (form.elements[n]) form.elements[n].value = f[n]; });
+      form.elements.sort.value = f.sort || 'recent';
+      showActive();
+    };
     const apply = () => {
-      const p = new URLSearchParams(Object.entries(f).filter(([, v]) => v));
+      const p = new URLSearchParams(Object.entries(f).filter(([k, v]) => v && !(k === 'sort' && v === 'recent')));
       try { history.replaceState(null, '', '#/leads' + (p.toString() ? '?' + p : '')); } catch { /* some embedded frames block this; filters still apply */ }
+      syncControls();
       refresh().catch((err) => toast(err.message));
     };
-    const form = qs('#filters');
-    let t;
-    form.elements.q.addEventListener('input', (e) => {
-      clearTimeout(t);
-      t = setTimeout(() => { f.q = e.target.value.trim(); apply(); }, 300);
+
+    // Search: matching leads drop down as you type; Enter (or "See all") filters the list.
+    const qIn = form.elements.q;
+    const sug = qs('#suggest');
+    let sugT;
+    let sugSeq = 0;
+    const hideSug = () => { sug.hidden = true; qIn.setAttribute('aria-expanded', 'false'); };
+    const search = (v) => { clearTimeout(sugT); sugSeq++; hideSug(); f.q = v; apply(); };
+    qIn.addEventListener('input', () => {
+      clearTimeout(sugT);
+      const v = qIn.value.trim();
+      if (v.length < 2) {
+        sugSeq++;
+        hideSug();
+        if (!v && f.q) search('');
+        return;
+      }
+      sugT = setTimeout(async () => {
+        const my = ++sugSeq;
+        const p = new URLSearchParams({ q: v, limit: '30', sort: 'name' });
+        if (ownerFilter()) p.set('owner', ownerFilter());
+        try {
+          const r = await api('GET', `/leads?${p}`);
+          if (my !== sugSeq || token !== state.navToken) return;
+          // Shops whose name starts with what was typed come first, then names that contain it.
+          const lv = v.toLowerCase();
+          const fit = (l) => { const n = l.business_name.toLowerCase(); return n.startsWith(lv) ? 0 : n.split(/\s+/).some((w) => w.startsWith(lv)) ? 1 : n.includes(lv) ? 2 : 3; };
+          r.leads = r.leads.map((l, i) => ({ l, i, k: fit(l) })).sort((a, b) => a.k - b.k || a.i - b.i).slice(0, 6).map((x) => x.l);
+          sug.innerHTML = toHtml(r.leads.length
+            ? html`${r.leads.map((l) => html`<a class="suggest-row" href="#/leads/${l.id}">
+                  <span class="s-name"><span class="name">${l.business_name}</span>${tempTag(l)}</span>
+                  <span class="s-meta">${[LABEL.status[l.status], place(l)].filter(Boolean).join(', ')}</span></a>`)}
+                <button type="button" class="suggest-all" data-suggest-all>${r.total > r.leads.length ? `See all ${r.total} in the list` : 'Show these in the list'}</button>`
+            : html`<p class="suggest-none">No lead matches “${v}”.</p>`);
+          sug.hidden = false;
+          qIn.setAttribute('aria-expanded', 'true');
+          on('[data-suggest-all]', 'click', () => { search(v); qIn.blur(); });
+        } catch { hideSug(); }
+      }, 200);
     });
+    // Tapping a suggestion blurs the box first: wait for the tap before closing.
+    qIn.addEventListener('blur', () => setTimeout(hideSug, 250));
+    qIn.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideSug(); });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
-      clearTimeout(t);
-      f.q = form.elements.q.value.trim();
-      form.elements.q.blur();
-      apply();
+      search(qIn.value.trim());
+      qIn.blur();
     });
+
+    // One Filter button holds stage, rating, city, area and sort.
+    const panel = qs('#filter-panel');
+    const toggleBtn = qs('[data-filter-toggle]');
+    const setPanel = (open) => { panel.hidden = !open; toggleBtn.setAttribute('aria-expanded', String(open)); };
+    toggleBtn.addEventListener('click', () => setPanel(panel.hidden));
+    on('[data-filter-done]', 'click', () => { setPanel(false); toggleBtn.focus(); });
     ['city', 'area', 'sort'].forEach((n) => form.elements[n] && form.elements[n].addEventListener('change', (e) => { f[n] = e.target.value; apply(); }));
-    on('[data-stage]', 'click', (e) => {
-      f.status = e.currentTarget.dataset.stage;
-      qsa('[data-stage]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.stage === f.status)));
-      apply();
-    });
-    const active = qs('.stage-tab[aria-pressed="true"]');
-    if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest', inline: 'center' });
-    on('[data-due]', 'click', (e) => {
-      f.due = e.currentTarget.dataset.due;
-      qsa('[data-due]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.due === f.due)));
-      apply();
-    });
+    on('[data-stage]', 'click', (e) => { f.status = e.currentTarget.dataset.stage; apply(); });
     on('[data-temp]', 'click', (e) => {
-      f.temp = e.currentTarget.dataset.temp;
-      qsa('[data-temp]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.temp === f.temp)));
+      const v = e.currentTarget.dataset.temp;
+      // "Not rated yet" turns off when tapped again.
+      f.temp = v === 'none' && f.temp === 'none' ? '' : v;
       apply();
     });
+    const clearAll = () => { Object.assign(f, { status: '', temp: f.temp === 'none' ? '' : f.temp, city: '', area: '', due: '', sort: 'recent' }); apply(); };
+    qs('#leads-results').parentElement.addEventListener('click', (e) => {
+      const x = e.target.closest('[data-unset]');
+      if (x) { f[x.dataset.unset] = x.dataset.unset === 'sort' ? 'recent' : ''; apply(); return; }
+      if (e.target.closest('[data-clear]')) clearAll();
+    });
+    showActive();
     bindOwnerPicker(() => refresh().catch((err) => toast(err.message)));
     await refresh();
   }
@@ -1588,7 +1689,7 @@
       const temp = temperature(l);
       const downs = temp === 'hot' ? [['interested', 'Interested'], ['maybe', 'Maybe later']] : temp === 'warm' ? [['maybe', 'Maybe later']] : [];
       wrap.innerHTML = toHtml(html`<form class="form" id="resched-form">
-        ${followupBlock({ next_followup_type: l.next_followup_type, next_followup_note: l.next_followup_note, next_followup_time: l.next_followup_time })}
+        ${followupBlock({ next_followup_type: l.next_followup_type, next_followup_note: l.next_followup_note, next_followup_time: l.next_followup_time || undefined })}
         ${downs.length ? html`<div class="fieldset step-down" data-step-down hidden>
           <div class="field"><span class="label">Asked to come later? They are now</span>${seg('interest', downs, '')}</div>
           <p class="small muted">That changes the badge from today, and it is kept in the history.</p>
@@ -1762,7 +1863,7 @@
           <div class="field"><span class="label">Demo <span class="req" data-demo-req aria-hidden="true">*</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>
           ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required placeholder="e.g. Wants a demo next week. Using another software now."></textarea>`, { required: true })}
           ${saidBlock()}
-          ${stageSeg(NEW_STAGES, 'interested')}
+          ${newLeadStage()}
           ${stageExtras()}
         </fieldset>
         ${followupBlock()}
@@ -1976,16 +2077,37 @@
     // Most often it's the same person as last time.
     const lastMet = interactions.find((i) => i.met_with) || null;
     const metWith = lastMet ? lastMet.met_with : ['owner', 'manager', 'staff'].find((r) => l[`${r}_name`] || l[`${r}_mobile`]) || '';
-    const metName = (lastMet && lastMet.met_name) || (metWith ? l[`${metWith}_name`] || '' : '');
-    // Opened from an overdue or today's follow-up: say what was planned.
-    const due = l.next_followup_date && l.next_followup_date <= today() ? l.next_followup_date : null;
-    const dueBox = due
-      ? html`<div class="${due < today() ? 'error-box' : 'warn-box'} due-box">
-          <strong>${due < today() ? `Follow-up was due ${fmtLong(due)}` : 'Follow-up due today'}</strong><br>
-          ${LABEL.kind[l.next_followup_type || 'visit']}${l.next_followup_time ? ` at ${fmtTime(l.next_followup_time)}` : ''}${l.next_followup_note ? `: ${l.next_followup_note}` : ''}.
-          <span class="due-links"><a href="#/leads/${l.id}">See the lead</a><a href="#/leads/${l.id}?reschedule=1">Not done yet? Change the date</a></span>
-        </div>`
-      : '';
+    // The name comes from the lead; they typed it when they added the lead.
+    const nameFor = (role) => (role ? l[`${role}_name`] || '' : '');
+    const phoneFor = (role) => (role ? l[`${role}_mobile`] || '' : '');
+    // What we know so far, so they don't have to open the lead first.
+    const last = interactions.find((i) => i.kind !== 'note') || null;
+    const lastComment = last ? last.comment : l.last_comment || '';
+    const who = lastMet ? lastMet.met_name || nameFor(lastMet.met_with) : '';
+    const whoRole = lastMet ? lastMet.met_with : metWith;
+    const contact = who || nameFor(whoRole)
+      ? { name: who || nameFor(whoRole), role: whoRole, phone: phoneFor(whoRole) }
+      : primaryContact(l) && { name: primaryContact(l).name, role: null, phone: primaryContact(l).phone };
+    const fu = DONE.includes(l.status) ? null : l.next_followup_date;
+    const fuKind = nextKind(l.next_followup_type, l.status);
+    const fuNote = l.next_followup_note && l.next_followup_note.toLowerCase() !== fuKind.toLowerCase() ? l.next_followup_note : '';
+    const fuWhat = fu ? `${fuKind.toLowerCase()}${l.next_followup_time ? ` at ${fmtTime(l.next_followup_time)}` : ''}${fuNote ? `: ${fuNote}` : ''}` : '';
+    const fuLine = !fu
+      ? ''
+      : fu < today()
+        ? html`<div class="recap-due is-late"><strong>Follow-up was due ${fmtShort(fu)}</strong> (${relDay(fu)}): ${fuWhat}.</div>`
+        : fu === today()
+          ? html`<div class="recap-due is-today"><strong>Follow-up due today</strong>: ${fuWhat}.</div>`
+          : html`<div class="recap-due"><strong>Next follow-up ${fmtShort(fu)}</strong>: ${fuWhat}.</div>`;
+    const recap = html`<section class="recap" aria-label="So far">
+        <div class="recap-head">${last
+          ? html`<strong>Last ${last.kind === 'call' ? 'call' : 'visit'}</strong> ${fmtShort(last.date)} (${agoDay(last.date)})${last.user_name && (isAdmin() || last.user_id !== state.user.id) ? `, by ${last.user_name}` : ''}`
+          : html`<strong>No visit or call yet</strong>`}</div>
+        ${contact ? html`<div class="recap-who">${contact.name}${contact.role ? ` (${LABEL.met[contact.role].toLowerCase()})` : ''}${contact.phone ? html`, <a href="${telHref(contact.phone)}">${fmtPhone(contact.phone)}</a>` : ''}</div>` : ''}
+        ${lastComment ? html`<p class="recap-said">${lastComment}</p>` : ''}
+        ${fuLine}
+        ${fu && fu <= today() ? html`<span class="due-links"><a href="#/leads/${l.id}">See the lead</a><a href="#/leads/${l.id}?reschedule=1">Not done yet? Change the date</a></span>` : ''}
+      </section>`;
 
     shell({
       title: l.business_name,
@@ -1993,7 +2115,7 @@
       tab: 'leads',
       body: html`
         <form class="form" id="log-form" novalidate>
-          ${dueBox}
+          ${recap}
           <fieldset class="fieldset">
             <legend>What happened</legend>
             <div class="field"><span class="label">How did you meet them?</span>${seg('kind', [['visit', 'Visited the shop'], ['call', 'Phone call']], kind)}</div>
@@ -2003,10 +2125,10 @@
               <input class="input" type="date" name="date" aria-label="Date" min="${addDays(today(), -EARLIEST_DAYS)}" max="${today()}" value="${today()}" hidden>
             </div>
             <p class="warn-box older-note" hidden>Older than the last visit or call (${l.last_contact_date ? fmtLong(l.last_contact_date) : ''}). It goes into the history on its date. The stage and the next follow-up stay as they are.</p>
-            <div class="field"><span class="label">Person you met</span>${seg('met_with', MET_OPTIONS, metWith)}</div>
-            ${field('Their name', html`<input class="input" name="met_name" maxlength="100" autocomplete="off" value="${metName}">`)}
-            <div class="field"><span class="label">Demo <span class="req" data-demo-req aria-hidden="true">*</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>
+            <div class="field"><span class="label" data-met-label>${kind === 'call' ? 'Whom you called' : 'Person you met'}</span>${seg('met_with', MET_OPTIONS, metWith)}
+              <span class="small muted met-who" data-met-who></span></div>
             ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required></textarea>`, { required: true })}
+            <div class="field"><span class="label">Demo <span class="muted">(if you gave one)</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>
             ${saidBlock(l.status === 'not_interested' ? 'no' : '')}
             <div data-now-only>
               ${stageSeg(STAGES, stageKey(l.status))}
@@ -2038,13 +2160,15 @@
       }
     });
     const clearDraft = draftKeep(form, `log-${id}`);
-    const names = { owner: l.owner_name, manager: l.manager_name, staff: l.staff_name };
-    let autoName = form.elements.met_name.value;
-    on('input[name="met_with"]', 'change', (e) => {
-      const nm = form.elements.met_name;
-      // Replace the name only if it was filled in for them, not typed.
-      if (!nm.value || nm.value === autoName) { nm.value = names[e.target.value] || ''; autoName = nm.value; }
-    });
+    // Who that is, from the lead. No name saved: the history shows the role.
+    const metWho = qs('[data-met-who]', form);
+    const syncWho = () => {
+      const role = form.elements.met_with.value;
+      const nm = nameFor(role);
+      metWho.textContent = !role ? '' : nm || `No ${LABEL.met[role].toLowerCase()} name saved on this lead.`;
+    };
+    on('input[name="met_with"]', 'change', syncWho);
+    syncWho();
     // The date is today unless they change it.
     const dateIn = form.elements.date;
     const showDate = () => { qs('[data-date-now]', form).hidden = true; dateIn.hidden = false; };
@@ -2053,10 +2177,13 @@
     // and where the phone is now says nothing about it.
     const isOlder = () => !!(l.last_contact_date && form.elements.date.value && form.elements.date.value < l.last_contact_date);
     const geoWrap = qs('[data-geo-wrap]');
-    const syncKind = () => { geoWrap.hidden = form.elements.kind.value !== 'visit' || isOlder(); };
+    const metLabel = qs('[data-met-label]', form);
+    const syncKind = () => {
+      geoWrap.hidden = form.elements.kind.value !== 'visit' || isOlder();
+      metLabel.textContent = form.elements.kind.value === 'call' ? 'Whom you called' : 'Person you met';
+    };
     on('input[name="kind"]', 'change', syncKind);
     syncKind();
-    bindDemoReq(form);
     const syncDate = () => {
       const older = isOlder();
       qs('.older-note', form).hidden = !older;
@@ -2079,8 +2206,6 @@
       e.preventDefault();
       const d = formData(form);
       const older = isOlder();
-      if (demoMissing(d) && !d.comment) return showError(form, new Error('Please add whether you gave a demo, and what they said.'));
-      if (demoMissing(d)) return showError(form, new Error('Please add whether you gave a demo (Demo done or Demo not done).'));
       if (!d.comment) return showError(form, new Error('Write what they said.'));
       if (d.date && d.date < addDays(today(), -EARLIEST_DAYS)) return showError(form, new Error('That date is more than 3 years ago. Check the year.'));
       if (!older && TEMP_STAGES.includes(d.status) && !d.said) {
@@ -2099,7 +2224,7 @@
           kind: d.kind,
           date: d.date,
           met_with: d.met_with || null,
-          met_name: d.met_name,
+          met_name: nameFor(d.met_with) || null,
           demo: d.demo || null,
           comment: d.comment,
           // An old record keeps the answer for history; it doesn't change the lead.
@@ -2221,49 +2346,23 @@
       body: html`
         ${notice ? html`<div class="ok-box pad" role="status">${notice}</div>` : ''}
         ${today_}
-        <nav class="hub" aria-label="Admin tools">
-          <a href="#/reports">Reports</a>
-          <a href="#/import">Import from Excel</a>
-          <a href="#/activity">Activity log</a>
-          <a href="#/deleted">Deleted leads</a>
-          <a href="#/backups">Backups</a>
-        </nav>
-        <details class="panel" ${new Raw(users.length <= 1 ? 'open' : '')}><summary>Add a salesperson</summary><div class="inner">
-          <form id="add-user" novalidate>
-            ${field('Full name', html`<input class="input" name="name" required maxlength="100" autocomplete="off">`, { required: true })}
-            <div class="field"><span class="label">Access</span>${seg('role', [['sales', 'Salesperson: sees only their own leads'], ['admin', 'Admin: sees everyone']], 'sales')}</div>
-            ${field('Mobile number', html`<input class="input input-mid" type="tel" name="mobile" maxlength="20" autocomplete="off" placeholder="98765 43210">`, { required: true, hint: 'They log in with this number. It must be theirs alone.' })}
-            <div data-for-role="sales">
-              ${field('City they work in', citySelect(''), { required: true, hint: 'Every lead they add goes under this city. They only type the area. Cities come from the list below.' })}
-              ${field('PIN', html`<input class="input input-short pin-input" name="pin" inputmode="numeric" maxlength="6" value="${genPin()}" autocomplete="off">`, { required: true, hint: '6 digits. You can send it to them on WhatsApp after adding. They can change it from the Me page.' })}
-            </div>
-            <div data-for-role="admin" hidden>
-              ${field('Username', html`<input class="input" name="username" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="e.g. suresh">`, { required: true })}
-              ${field('Password', html`<input class="input" name="password" minlength="12" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Admins log in with username and password, because they can see every lead. Share it with them; they can change it, and add their own mobile and PIN login, from My account.' })}
-            </div>
-            <div class="field"><button class="btn" type="submit">Add person</button></div>
-          </form>
-        </div></details>
-        <details class="panel" id="cities-panel" ${new Raw((state.meta.cities || []).length ? '' : 'open')}><summary>Cities (${(state.meta.cities || []).length})</summary><div class="inner">
-          <p class="small">The cities your team works in. Salespeople never type a city: their leads go under the city you give them. Anywhere a city is chosen, it comes from this list.</p>
-          ${(state.meta.cities || []).length ? html`<ul class="city-list">${state.meta.cities.map((c) => html`<li><span>${c}</span><button class="linkish" type="button" data-del-city="${c}">Remove</button></li>`)}</ul>` : html`<p class="small muted">No cities yet.</p>`}
-          <form id="add-city" class="field" novalidate>
-            <span class="label">Add a city</span>
-            <div class="row-2"><input class="input" name="city_name" maxlength="80" autocomplete="off" placeholder="e.g. Mumbai"><button class="btn secondary" type="submit">Add city</button></div>
-          </form>
-        </div></details>
         <h2 class="section-head"><span>People</span><span class="count">${active.length} active</span></h2>
-        <ul class="ledger">
-          ${users.map((u) => html`<li class="ledger-row no-stamp">
+        <ul class="menu">
+          ${users.map((u) => html`<li>
             <details class="user-details">
-              <summary class="user-row"><span class="who"><strong>${u.name}${u.id === state.user.id ? ' (you)' : ''}</strong>
-                <span class="small muted">${u.city ? `${u.city}, ` : ''}${u.role === 'admin' ? `username ${u.username}` : fmtPhone(u.mobile) || 'no mobile'}, ${plural(u.lead_count, 'lead')}</span></span>
+              <summary class="menu-row"><span class="who"><strong>${u.name}${u.id === state.user.id ? ' (you)' : ''}</strong>
+                <span class="sub">${u.city ? `${u.city}, ` : ''}${u.role === 'admin' ? `username ${u.username}` : fmtPhone(u.mobile) || 'no mobile'}, ${plural(u.lead_count, 'lead')}</span></span>
                 ${u.role === 'sales' && !u.city ? html`<span class="tag off">No city</span>` : ''}
                 ${u.role === 'sales' && u.active && !u.has_pin ? html`<span class="tag off">No PIN</span>` : ''}
                 ${u.pin_locked ? html`<span class="tag late">${u.role === 'admin' ? 'PIN locked' : 'Locked'}</span>` : ''}
                 ${u.role === 'admin' ? html`<span class="tag">Admin</span>` : ''}${u.active ? '' : html`<span class="tag off">Inactive</span>`}
-                <span class="manage">Manage</span>
               </summary>
+              <div class="menu-body">
+              <form class="field" data-name-for="${u.id}">
+                <span class="label">${u.id === state.user.id ? 'Your name' : 'Name'}</span>
+                <div class="row-2"><input class="input" name="name" maxlength="100" autocomplete="off" value="${u.name}"><button class="btn secondary" type="submit">Save name</button></div>
+                <span class="hint">${u.id === state.user.id ? 'Shown to your team and in the history instead of a username.' : 'Shown on their leads, in the history and in Reports.'}</span>
+              </form>
               <form class="field" data-city-for="${u.id}">
                 <span class="label">City${u.role === 'admin' ? ' (optional for admins)' : ''}</span>
                 <div class="row-2">${citySelect(u.city || '')}<button class="btn secondary" type="submit">Save city</button></div>
@@ -2295,8 +2394,41 @@
                 <button class="btn secondary" type="button" data-role="${u.id}" data-is-admin="${u.role === 'admin' ? '1' : ''}" data-has-city="${u.city ? '1' : ''}" data-mobile="${u.mobile || ''}" data-name="${u.name}" data-username="${u.username}">${u.role === 'admin' ? 'Make salesperson' : 'Make admin'}</button>
               </div>
               ${u.active ? html`<span class="hint">Deactivating signs them out at once. Their leads stay; move them to someone else.</span>` : ''}`}
+              </div>
             </details>
           </li>`)}
+          <li><details class="add-person" ${new Raw(users.length <= 1 ? 'open' : '')}><summary class="menu-row is-add"><span class="who"><strong>Add a salesperson</strong></span></summary><div class="menu-body">
+          <form id="add-user" novalidate>
+            ${field('Full name', html`<input class="input" name="name" required maxlength="100" autocomplete="off">`, { required: true })}
+            <div class="field"><span class="label">Access</span>${seg('role', [['sales', 'Salesperson: sees only their own leads'], ['admin', 'Admin: sees everyone']], 'sales')}</div>
+            ${field('Mobile number', html`<input class="input input-mid" type="tel" name="mobile" maxlength="20" autocomplete="off" placeholder="98765 43210">`, { required: true, hint: 'They log in with this number. It must be theirs alone.' })}
+            <div data-for-role="sales">
+              ${field('City they work in', citySelect(''), { required: true, hint: 'Every lead they add goes under this city. They only type the area. Cities come from the list below.' })}
+              ${field('PIN', html`<input class="input input-short pin-input" name="pin" inputmode="numeric" maxlength="6" value="${genPin()}" autocomplete="off">`, { required: true, hint: '6 digits. You can send it to them on WhatsApp after adding. They can change it from the Me page.' })}
+            </div>
+            <div data-for-role="admin" hidden>
+              ${field('Username', html`<input class="input" name="username" maxlength="40" autocapitalize="none" autocomplete="off" placeholder="e.g. suresh">`, { required: true })}
+              ${field('Password', html`<input class="input" name="password" minlength="12" value="${genPw()}" autocomplete="off">`, { required: true, hint: 'Admins log in with username and password, because they can see every lead. Share it with them; they can change it, and add their own mobile and PIN login, from My account.' })}
+            </div>
+            <div class="field"><button class="btn" type="submit">Add person</button></div>
+          </form>
+          </div></details></li>
+        </ul>
+        <h2 class="section-head"><span>Settings and tools</span></h2>
+        <ul class="menu">
+          <li><details id="cities-panel" ${new Raw((state.meta.cities || []).length ? '' : 'open')}><summary class="menu-row"><span class="who"><strong>Cities</strong><span class="sub">${(state.meta.cities || []).join(', ') || 'None yet'}</span></span><span class="count">${(state.meta.cities || []).length}</span></summary><div class="menu-body">
+            <p class="small">The cities your team works in. Salespeople never type a city: their leads go under the city you give them. Anywhere a city is chosen, it comes from this list.</p>
+            ${(state.meta.cities || []).length ? html`<ul class="city-list">${state.meta.cities.map((c) => html`<li><span>${c}</span><button class="linkish" type="button" data-del-city="${c}">Remove</button></li>`)}</ul>` : html`<p class="small muted">No cities yet.</p>`}
+            <form id="add-city" class="field" novalidate>
+              <span class="label">Add a city</span>
+              <div class="row-2"><input class="input" name="city_name" maxlength="80" autocomplete="off" placeholder="e.g. Mumbai"><button class="btn secondary" type="submit">Add city</button></div>
+            </form>
+          </div></details></li>
+          <li><a class="menu-row is-link" href="#/reports"><span class="who"><strong>Reports</strong><span class="sub">Visits, calls, wins and follow-ups by person</span></span></a></li>
+          <li><a class="menu-row is-link" href="#/import"><span class="who"><strong>Import from Excel</strong><span class="sub">Add many leads from a sheet</span></span></a></li>
+          <li><a class="menu-row is-link" href="#/activity"><span class="who"><strong>Activity log</strong><span class="sub">Who changed what, and when</span></span></a></li>
+          <li><a class="menu-row is-link" href="#/deleted"><span class="who"><strong>Deleted leads</strong><span class="sub">Bring back a lead deleted by mistake</span></span></a></li>
+          <li><a class="menu-row is-link" href="#/backups"><span class="who"><strong>Backups</strong><span class="sub">A copy of all the data, made every night</span></span></a></li>
         </ul>`,
     });
 
@@ -2361,6 +2493,18 @@
           ? `${user.name} added as admin. Login: username ${user.username}, password ${d.password}.`
           : pinNotice(`${user.name} added for ${user.city}.`, user, d.pin));
       } catch (err) { showError(form, err); }
+    });
+    on('[data-name-for]', 'submit', async (e) => {
+      e.preventDefault();
+      const name = e.target.elements.name.value.trim();
+      if (!name) return toast('Type the name.');
+      try {
+        const r = await api('PATCH', `/users/${e.target.dataset.nameFor}`, { name });
+        if (r.user.id === state.user.id) state.user.name = r.user.name;
+        await refreshMeta();
+        toast(`Name saved: ${r.user.name}`);
+        viewTeam();
+      } catch (err) { toast(err.message); }
     });
     on('[data-mobile-for]', 'submit', async (e) => {
       e.preventDefault();
@@ -2627,7 +2771,13 @@
           <div class="detail-actions"><a class="btn secondary" href="#/reports">My report: visits, calls and wins</a></div>`}
         <h2 class="section-head"><span>Reminders on this phone</span></h2>
         <div class="pad push-box" id="push-box"><p class="small muted">Checking…</p></div>
-        ${u.role === 'admin' ? html`<details class="panel" id="pin-login-panel"><summary>Mobile and PIN login: ${u.has_pin ? 'on' : 'off'}</summary><div class="inner">
+        ${u.role === 'admin' ? html`<details class="panel" id="name-panel"><summary>Your name: ${u.name}</summary><div class="inner">
+          <form id="my-name" novalidate>
+            ${field('Name', html`<input class="input" name="name" maxlength="100" autocomplete="name" value="${u.name}">`, { hint: 'Your team sees this name on leads you add, in the history and in Reports.' })}
+            <div class="field"><button class="btn" type="submit">Save name</button></div>
+          </form>
+        </div></details>
+        <details class="panel" id="pin-login-panel"><summary>Mobile and PIN login: ${u.has_pin ? 'on' : 'off'}</summary><div class="inner">
           <p class="small">${u.has_pin
             ? `You can log in with ${fmtPhone(u.mobile)} and your PIN, like your team. Your username and password still work.`
             : 'Log in like your team, with your mobile number and a 6-digit PIN. Your username and password keep working, so you can always get in.'}</p>
@@ -2654,6 +2804,19 @@
         <div class="detail-actions"><button class="btn danger" type="button" id="logout">Log out</button></div>`,
     });
     bindPinLoginForm(() => viewMe());
+    on('#my-name', 'submit', async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      const name = form.elements.name.value.trim();
+      if (!name) return showError(form, new Error('Type your name.'));
+      try {
+        const r = await api('PATCH', `/users/${state.user.id}`, { name });
+        state.user.name = r.user.name;
+        state.meta = await api('GET', '/meta');
+        toast(`Name saved: ${r.user.name}`);
+        viewMe();
+      } catch (err) { showError(form, err); }
+    });
     on('#pin-login-off', 'click', async () => {
       if (!confirm('Turn off PIN login? You will log in with your username and password only.')) return;
       try {

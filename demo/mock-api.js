@@ -448,7 +448,7 @@
       next_followup_type: b.next_followup_type === 'call' ? 'call' : 'visit', next_followup_note: str(b.next_followup_note, 300),
     };
   }
-  function parseAct(b, t) {
+  function parseAct(b, t, { firstVisit = false } = {}) {
     const kind = b.kind || 'visit';
     if (!['visit', 'call'].includes(kind)) throw new E(400, 'Log a visit or a call.');
     const date = b.date || t;
@@ -461,7 +461,7 @@
     if (b.status) b.status = stageKey(b.status);
     if (b.status && !STATUSES.includes(b.status)) throw new E(400, 'Unknown status.');
     if (b.demo && !DEMO.includes(b.demo)) throw new E(400, 'Demo is either done or not done.');
-    if (kind === 'visit' && !b.demo) throw new E(400, 'Choose Demo done or Demo not done for this visit.');
+    if (firstVisit && kind === 'visit' && !b.demo) throw new E(400, 'Choose Demo done or Demo not done for this visit.');
     if (b.interest && !INTEREST.includes(b.interest)) throw new E(400, 'Choose Ready to buy, Interested or Maybe later.');
     return {
       interest: b.interest || null,
@@ -740,7 +740,7 @@
     const owner = u.role === 'admin' && b.owner_id ? activeUser(b.owner_id).id : u.id;
     data.city = cityFor(u, owner, u.role === 'admin' ? listedCity(data.city) : data.city);
     snapPlace(data);
-    const visit = b.visit ? parseAct(b.visit, t) : null;
+    const visit = b.visit ? parseAct(b.visit, t, { firstVisit: true }) : null;
     if (visit) {
       checkStage(visit.status_after, visit, data);
       checkNextStep(data, visit, t);
@@ -798,6 +798,7 @@
     const u = me();
     const l = getLead(id);
     const parsed = parseAct(b, day());
+    if (parsed.met_with && !parsed.met_name) parsed.met_name = l[`${parsed.met_with}_name`] || null;
     const old = olderVisit(l, parsed);
     const a = old || parsed;
     checkStage(a.status_after, a, l);
@@ -1323,7 +1324,10 @@
       }
       c.role = role;
     }
-    if (b.name !== undefined) c.name = str(b.name, 100) || u.name;
+    if (b.name !== undefined) {
+      c.name = str(b.name, 100);
+      if (!c.name) throw new E(400, 'Name is required.');
+    }
     if (b.active !== undefined) c.active = b.active ? 1 : 0;
     Object.assign(u, c);
     return { user: pub(u) };

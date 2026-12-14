@@ -485,7 +485,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     };
   }
 
-  function parseInteraction(body, today) {
+  function parseInteraction(body, today, { firstVisit = false } = {}) {
     const kind = body.kind || 'visit';
     if (!['visit', 'call'].includes(kind)) throw new HttpError(400, 'Log a visit or a call.');
     const date = body.date || today;
@@ -498,8 +498,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (met_with && !MET_WITH.includes(met_with)) throw new HttpError(400, 'Unknown contact person.');
     const demo = body.demo || null;
     if (demo && !DEMO.includes(demo)) throw new HttpError(400, 'Demo is either done or not done.');
-    // Every visit says whether a demo was given, so demo numbers in Reports are complete. Calls may skip it.
-    if (kind === 'visit' && !demo) throw new HttpError(400, 'Choose Demo done or Demo not done for this visit.');
+    // The first visit, when the lead is added, says whether a demo was given. Later visits may skip it.
+    if (firstVisit && kind === 'visit' && !demo) throw new HttpError(400, 'Choose Demo done or Demo not done for this visit.');
     const comment = str(body.comment, 2000);
     if (!comment) throw new HttpError(400, 'Write what they said.');
     let status_after = null;
@@ -1074,7 +1074,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (req.user.role === 'admin' && body.owner_id) ownerId = activeUserOr400(body.owner_id).id;
     lead.city = cityFor(req, ownerId, req.user.role === 'admin' ? listedCity(lead.city) : lead.city);
     snapPlace(lead);
-    const visit = body.visit ? parseInteraction(body.visit, today) : null;
+    const visit = body.visit ? parseInteraction(body.visit, today, { firstVisit: true }) : null;
     if (visit) {
       checkStage(visit.status_after, visit, lead);
       checkNextStep(lead, visit, today);
@@ -1180,6 +1180,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
     const parsed = parseInteraction(req.body || {}, today);
+    // The form no longer asks for the name: it is the one saved on the lead for that person.
+    if (parsed.met_with && !parsed.met_name) parsed.met_name = lead[`${parsed.met_with}_name`] || null;
     const old = olderVisit(lead, parsed);
     const it = old || parsed;
     checkStage(it.status_after, it, lead);

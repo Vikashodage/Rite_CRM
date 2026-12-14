@@ -5,7 +5,8 @@
  *
  *   - Each morning at 09:00 (REMINDER_TIME): how many follow-ups are due today (how many of them
  *     are setups, Hot and Warm) and overdue. Sent only if there are any. The admin gets the team's.
- *   - 15 minutes before a follow-up that has a time: "Call at 4:30 pm: Sharma Sweets".
+ *   - 15 minutes before a follow-up that has a time: "Call at 4:30 pm: Sharma Sweets". Several at the
+ *     same time go as one message: "3 follow-ups at 11 am".
  *
  * Messages go through the phone browser's own push service (Google for Chrome and Android,
  * Apple for iPhone, Mozilla for Firefox, Microsoft for Edge), using the open Web Push
@@ -172,7 +173,7 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
     dueTeam: db.prepare(`SELECT u.id AS owner, u.name, l.next_followup_date, l.status, l.interest, l.interest_date
       FROM leads l JOIN users u ON u.id = l.owner_id WHERE l.next_followup_date <= @today AND NOT ${NOT_COLD}`),
     timed: db.prepare(`SELECT l.id, l.owner_id, l.business_name, l.next_followup_time AS time, l.next_followup_type AS type,
-        l.next_followup_note AS note, l.status
+        l.next_followup_note AS note, l.status, l.interest, l.interest_date
       FROM leads l JOIN users u ON u.id = l.owner_id
       WHERE l.next_followup_date = ? AND l.next_followup_time IS NOT NULL AND u.active = 1
         AND l.owner_id IN (SELECT user_id FROM push_subs)`),
@@ -281,20 +282,34 @@ function createReminders({ db, env = process.env, fetchImpl = (...a) => fetch(..
       }
     }
     const nowMin = minutes(clock);
+    // Several follow-ups at the same time (11 am is the form's default) go as one message, not a burst.
+    const groups = new Map();
     for (const l of q.timed.all(today)) {
       const diff = minutes(l.time) - nowMin;
       if (diff > BEFORE_MIN || diff < -LATE_MIN) continue;
       if (!q.claim.run(l.owner_id, `at:${l.id}:${today}:${l.time}`, now.toISOString()).changes) continue;
-      sent += await sendTo(
-        l.owner_id,
-        {
+      const k = `${l.owner_id} ${l.time}`;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(l);
+    }
+    for (const list of groups.values()) {
+      const [l] = list;
+      const sorted = list.map((r, i) => ({ r, i, k: rank(r, today) })).sort((a, b) => a.k - b.k || a.i - b.i).map(({ r }) => r);
+      const msg = list.length === 1
+        ? {
           title: `${kindWord(l.type, l.status)} at ${U.prettyTime(l.time)}: ${l.business_name}`,
           body: l.note || 'Tap to open the lead.',
           url: `/#/leads/${l.id}`,
           tag: `lead-${l.id}`,
-        },
-        { ttl: (BEFORE_MIN + LATE_MIN) * 60 }
-      );
+        }
+        : {
+          title: `${list.length} follow-ups at ${U.prettyTime(l.time)}`,
+          body: sorted.slice(0, 3).map((r) => `${r.business_name} (${kindWord(r.type, r.status).toLowerCase()})`).join(', ') +
+            (list.length > 3 ? ` and ${list.length - 3} more` : ''),
+          url: '/#/',
+          tag: `at-${today}-${l.time}`,
+        };
+      sent += await sendTo(l.owner_id, msg, { ttl: (BEFORE_MIN + LATE_MIN) * 60 });
     }
     return sent;
   }

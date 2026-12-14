@@ -1502,6 +1502,18 @@ test('reminders: 9 am summary and 15 minutes before a timed follow-up, each sent
     assert.equal((await ravi.post(`/leads/${timed.id}/followup`, { next_followup_date: tomorrow, next_followup_time: '18:00', next_followup_type: 'visit' })).status, 200);
     assert.equal(await app.tick(at('17:50')), 1);
     assert.equal(inbox.pop().msg.title, 'Visit at 6 pm: Sharma Sweets');
+    // Several at the same time: one message, setups and Hot first.
+    for (const [name, phone, extra] of [['Tea Stall', '9822000416', {}], ['Juice Bar', '9822000417', { interest: 'ready' }], ['Pan Shop', '9822000418', {}], ['Snack Hut', '9822000419', {}]]) {
+      await lead(ravi, name, phone, { next_followup_time: '19:00', ...extra });
+    }
+    assert.equal(await app.tick(at('18:45')), 1, 'one message for four');
+    assert.deepEqual(inbox.pop().msg, {
+      title: '4 follow-ups at 7 pm',
+      body: 'Juice Bar (call), Tea Stall (call), Pan Shop (call) and 1 more',
+      url: '/#/',
+      tag: `at-${tomorrow}-19:00`,
+    });
+    assert.equal(await app.tick(at('18:50')), 0, 'not twice');
 
     // A phone that turned reminders off at the push service is forgotten.
     gone.add(raviPhone.endpoint);
@@ -1706,19 +1718,22 @@ test('demo done or not; the stage groups on the Leads tabs', async () => {
   const f = await freshServer();
   try {
     const { boss } = f;
-    const add = (name, mobile, visit) => boss.post('/leads', { business_name: name, owner_mobile: mobile, city: 'Pune', visit: { demo: 'not_done', kind: 'visit', comment: 'Visited', interest: 'interested', next_followup_date: tomorrow, ...visit } });
+    const add = (name, mobile, visit) => boss.post('/leads', { business_name: name, owner_name: 'Sunil', owner_mobile: mobile, city: 'Pune', visit: { demo: 'not_done', kind: 'visit', comment: 'Visited', interest: 'interested', next_followup_date: tomorrow, ...visit } });
     let r = await add('A', '9000000101', { demo: 'done', status: 'interested' });
     assert.equal(r.status, 201, JSON.stringify(r.data));
     const a = r.data.lead;
     assert.equal((await boss.get(`/leads/${a.id}`)).data.interactions[0].demo, 'done');
     assert.match((await add('B', '9000000102', { demo: 'maybe' })).data.error, /Demo is either done or not done/);
-    // A visit must say; a call may skip it.
+    // The first visit must say; later visits and calls may skip it.
     assert.match((await add('B', '9000000102', { demo: '' })).data.error, /Choose Demo done or Demo not done/);
-    assert.match((await boss.post(`/leads/${a.id}/interactions`, { comment: 'Dropped in' })).data.error, /Choose Demo done or Demo not done/);
+    r = await boss.post(`/leads/${a.id}/interactions`, { comment: 'Dropped in', met_with: 'owner', interest: 'interested', next_followup_date: tomorrow });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    // The form doesn't ask for the name: it comes from the lead.
+    assert.equal(r.data.interactions[0].met_name, 'Sunil');
     assert.equal((await boss.post(`/leads/${a.id}/interactions`, { kind: 'call', comment: 'Rang them', interest: 'interested', next_followup_date: tomorrow })).status, 201);
     r = await boss.post(`/leads/${a.id}/interactions`, { demo: 'not_done', kind: 'call', comment: 'Called back', status: 'closing', interest: 'ready', next_followup_date: tomorrow });
     assert.equal(r.status, 201, JSON.stringify(r.data));
-    assert.deepEqual(r.data.interactions.map((i) => i.demo), ['not_done', null, 'done']);
+    assert.deepEqual(r.data.interactions.map((i) => i.demo), ['not_done', null, null, 'done']);
     await add('C', '9000000103', {});
     await add('D', '9000000104', { status: 'quotation_sent', quote_amount: 12000 });
     await add('E', '9000000105', { status: 'converted', quote_amount: 30000, next_followup_time: '10:00' });
