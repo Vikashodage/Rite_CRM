@@ -115,9 +115,11 @@
   const COLD_DAYS = 30;
   const COLD_STAGES = ['interested', 'quotation_sent', 'closing'];
   // What the customer said, cooled by time (as in src/util.js): Ready to buy is Hot for 7 days, then
-  // Warm for 21; Interested is Warm for 21; Maybe later is Cold. Only open stages before Setup.
-  const INTEREST = ['ready', 'interested', 'maybe'];
-  const SAID = { ready: 'Ready to buy', interested: 'Interested', maybe: 'Maybe later' };
+  // Warm for 21; Interested and Still deciding are Warm for 21; Maybe later is Cold. Only open stages
+  // before Setup.
+  const INTEREST = ['ready', 'interested', 'deciding', 'maybe'];
+  const WARM_ANSWERS = ['interested', 'deciding'];
+  const SAID = { ready: 'Ready to buy', interested: 'Interested', deciding: 'Still deciding', maybe: 'Maybe later' };
   const HOT_DAYS = 7;
   const WARM_DAYS = 21;
   const TEMP_STAGES = ['interested', 'quotation_sent', 'closing'];
@@ -129,7 +131,7 @@
     if (!l || !l.interest || !l.interest_date || !TEMP_STAGES.includes(l.status)) return null;
     const age = daysBetween(l.interest_date, t);
     if (l.interest === 'ready') return age < HOT_DAYS ? 'hot' : age < HOT_DAYS + WARM_DAYS ? 'warm' : 'cold';
-    if (l.interest === 'interested') return age < WARM_DAYS ? 'warm' : 'cold';
+    if (WARM_ANSWERS.includes(l.interest)) return age < WARM_DAYS ? 'warm' : 'cold';
     return 'cold';
   }
   function badgeEnds(l, t) {
@@ -164,7 +166,7 @@
     if (a.kind === 'note') return;
     const status = a.status_after || l.status;
     if (!TEMP_STAGES.includes(status)) a.interest = null;
-    else if (!a.interest) throw new E(400, 'Choose what the customer said: Ready to buy, Interested or Maybe later.');
+    else if (!a.interest) throw new E(400, 'Choose what the customer said: Ready to buy, Interested, Still deciding or Maybe later.');
     if (DONE.includes(status)) return;
     if (status === 'converted') {
       if (!a.next_followup_date) throw new E(400, 'Pick the setup date.');
@@ -462,7 +464,7 @@
     if (b.status && !STATUSES.includes(b.status)) throw new E(400, 'Unknown status.');
     if (b.demo && !DEMO.includes(b.demo)) throw new E(400, 'Demo is either done or not done.');
     if (firstVisit && kind === 'visit' && !b.demo) throw new E(400, 'Choose Demo done or Demo not done for this visit.');
-    if (b.interest && !INTEREST.includes(b.interest)) throw new E(400, 'Choose Ready to buy, Interested or Maybe later.');
+    if (b.interest && !INTEREST.includes(b.interest)) throw new E(400, 'Choose what the customer said.');
     return {
       interest: b.interest || null,
       kind, date, met_with: b.met_with || null, met_name: str(b.met_name, 100), demo: b.demo || null, comment, status_after: b.status || null,
@@ -853,7 +855,7 @@
     const temp = temperature(l, t);
     let interest = null;
     if (b.interest) {
-      const allowed = temp === 'hot' ? ['interested', 'maybe'] : temp === 'warm' ? ['maybe'] : [];
+      const allowed = temp === 'hot' ? ['interested', 'deciding', 'maybe'] : temp === 'warm' ? ['maybe'] : [];
       if (!allowed.includes(b.interest)) throw new E(400, 'That answer can only step a Hot or Warm lead down.');
       interest = b.interest;
     }

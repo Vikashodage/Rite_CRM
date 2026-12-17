@@ -179,6 +179,7 @@
   const RATING_WORDS = [
     ['ready', ['hot', 'very hot', 'ready', 'ready to buy', 'high', 'a']],
     ['interested', ['warm', 'interested', 'medium', 'mid', 'b']],
+    ['deciding', ['deciding', 'still deciding', 'evaluating', 'thinking', 'thinking it over', 'undecided']],
     ['maybe', ['cold', 'maybe', 'maybe later', 'later', 'low', 'c']],
   ];
   function ratingOf(v) {

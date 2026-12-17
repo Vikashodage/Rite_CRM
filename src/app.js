@@ -45,7 +45,7 @@ const STATUS_LABELS = {
   not_interested: 'Not interested',
 };
 // What the customer said, as the salesperson taps it.
-const INTEREST_LABELS = { ready: 'Ready to buy', interested: 'Interested', maybe: 'Maybe later' };
+const INTEREST_LABELS = { ready: 'Ready to buy', interested: 'Interested', deciding: 'Still deciding', maybe: 'Maybe later' };
 const TEMP_LABELS = { hot: 'Hot', warm: 'Warm', cold: 'Cold' };
 // Finished stages: nothing more to follow up.
 const DONE_STATUSES = ['onboarded', 'not_interested'];
@@ -452,7 +452,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     if (it.kind === 'note') return;
     const status = it.status_after || lead.status;
     if (!U.TEMP_STAGES.includes(status)) it.interest = null;
-    else if (!it.interest) throw new HttpError(400, 'Choose what the customer said: Ready to buy, Interested or Maybe later.');
+    else if (!it.interest) throw new HttpError(400, 'Choose what the customer said: Ready to buy, Interested, Still deciding or Maybe later.');
     if (DONE_STATUSES.includes(status)) return;
     if (status === 'converted') {
       if (!it.next_followup_date) throw new HttpError(400, 'Pick the setup date.');
@@ -1246,7 +1246,8 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
 
   // Move or clear the next follow-up without logging a visit. Kept in history as a note.
   // An open lead can't be left without one. A date past a Hot or Warm lead's window needs a cooler
-  // answer: `interest` may step it down (Hot to Interested or Maybe later, Warm to Maybe later).
+  // answer: `interest` may step it down (Hot to Interested, Still deciding or Maybe later; Warm to
+  // Maybe later).
   api.post('/leads/:id/followup', requireUser, (req, res) => {
     const today = savedOn(req);
     const lead = getLeadOr404(req, req.params.id);
@@ -1261,7 +1262,7 @@ function createApp({ db, publicDir = path.join(__dirname, '..', 'public'), pinKe
     const temp = U.temperature(lead, today);
     let interest = null;
     if (body.interest) {
-      const allowed = temp === 'hot' ? ['interested', 'maybe'] : temp === 'warm' ? ['maybe'] : [];
+      const allowed = temp === 'hot' ? ['interested', 'deciding', 'maybe'] : temp === 'warm' ? ['maybe'] : [];
       if (!allowed.includes(body.interest)) throw new HttpError(400, 'That answer can only step a Hot or Warm lead down.');
       interest = body.interest;
     }

@@ -350,21 +350,24 @@
     },
   };
   // What the customer said on a visit or call. It sets how hot the lead is (same rules as the server).
-  const SAID = [['ready', 'Ready to buy'], ['interested', 'Interested'], ['maybe', 'Maybe later'], ['no', 'Not interested']];
+  const SAID = [['ready', 'Ready to buy'], ['interested', 'Interested'], ['deciding', 'Still deciding'], ['maybe', 'Maybe later'], ['no', 'Not interested']];
   const SAID_LABEL = Object.fromEntries(SAID);
   const TEMP_LABEL = { hot: 'Hot', warm: 'Warm', cold: 'Cold' };
-  // Ready to buy: Hot for 7 days, then Warm for 21. Interested: Warm for 21. Then Cold. Maybe later: Cold.
+  // Ready to buy: Hot for 7 days, then Warm for 21. Interested and Still deciding: Warm for 21. Then
+  // Cold. Maybe later: Cold.
   const HOT_DAYS = 7;
   const WARM_DAYS = 21;
   // Only these stages have a badge; Setup, Converted and Not interested don't.
   const TEMP_STAGES = ['interested', 'quotation_sent', 'closing'];
-  // The follow-up each answer suggests: Tomorrow, In 3 days, In a month.
-  const SUGGEST = { ready: '1', interested: '3', maybe: '30' };
+  // The answers that start Warm, without a Hot week first.
+  const WARM_ANSWERS = ['interested', 'deciding'];
+  // The follow-up each answer suggests: Tomorrow, In 3 days, In a week, In a month.
+  const SUGGEST = { ready: '1', interested: '3', deciding: '7', maybe: '30' };
   function temperature(l, t = today()) {
     if (!l || !l.interest || !l.interest_date || !TEMP_STAGES.includes(l.status)) return null;
     const age = daysBetween(l.interest_date, t);
     if (l.interest === 'ready') return age < HOT_DAYS ? 'hot' : age < HOT_DAYS + WARM_DAYS ? 'warm' : 'cold';
-    if (l.interest === 'interested') return age < WARM_DAYS ? 'warm' : 'cold';
+    if (WARM_ANSWERS.includes(l.interest)) return age < WARM_DAYS ? 'warm' : 'cold';
     return 'cold';
   }
   // The last day of the badge the lead has now; a follow-up must fall on or before it. null for Cold.
@@ -390,7 +393,20 @@
     return `A ${hot ? 'Hot' : 'Warm'} lead needs a follow-up by ${fmtShort(end)}. Pick a nearer date, or ${reschedule ? `change what they said to ${other}` : `choose ${other}`}.`;
   }
   const MET_OPTIONS = [['owner', 'Owner'], ['manager', 'Manager'], ['staff', 'Staff']];
-  const NEXT_STEPS = ['Send quotation', 'Give demo', 'Meet the owner', 'Revisit', 'Close the deal', 'Setup', 'Collect payment'];
+  // "What to do next" chips for the stage the lead is at after saving. "Give demo" goes once a demo is done.
+  const NEXT_STEPS = {
+    interested: ['Give demo', 'Meet the owner', 'Send quotation', 'Revisit'],
+    quotation_sent: ['Follow up on quotation', 'Revise quotation', 'Meet the owner', 'Give demo', 'Close the deal'],
+    closing: ['Close the deal', 'Revise quotation', 'Meet the owner', 'Collect advance'],
+    converted: ['Setup', 'Collect payment', 'Train the staff'],
+    onboarded: ['Collect payment', "Check how it's going", 'Ask for a referral'],
+    not_interested: ['Try again later'],
+  };
+  const ALL_STEPS = [...new Set(Object.values(NEXT_STEPS).flat())];
+  const stepsFor = (status, demoDone) => (NEXT_STEPS[status] || NEXT_STEPS.interested).filter((x) => !(demoDone && x === 'Give demo'));
+  const stepChips = (list) => list.map((x) => html`<button type="button" class="chip" data-step="${x}">${x}</button>`);
+  // A demo once given is not asked about again.
+  const demoGiven = (interactions) => (interactions || []).find((i) => i.demo === 'done') || null;
   const DEMO_OPTIONS = [['done', 'Demo done'], ['not_done', 'Demo not done']];
   const DEMO_LABEL = { done: 'Demo done', not_done: 'Demo not done' };
   // Follow-up times are whole hours, through the working day.
@@ -881,7 +897,7 @@
         </div>
         <div class="field">
           <span class="label">What to do next</span>
-          <div class="step-chips">${NEXT_STEPS.map((x) => html`<button type="button" class="chip" data-step="${x}">${x}</button>`)}</div>
+          <div class="step-chips" data-step-chips>${stepChips(stepsFor('interested'))}</div>
           <input class="input" name="next_followup_note" maxlength="300" aria-label="What to do next" placeholder="Or type it, e.g. bring the rate card" value="${values.next_followup_note || ''}">
         </div>
       </div>
@@ -889,10 +905,10 @@
     </fieldset>`;
   }
   /*
-   * `context()` says what the date is for: { status, lead } where lead has the stage and what the
-   * customer said (interest, interest_date) as they would be after saving. At Setup the section asks
-   * for the setup date and time; at Converted or Not interested it is optional; otherwise the
-   * Hot / Warm window applies.
+   * `context()` says what the date is for: { status, lead, demoDone } where lead has the stage and
+   * what the customer said (interest, interest_date) as they would be after saving. At Setup the
+   * section asks for the setup date and time; at Converted or Not interested it is optional;
+   * otherwise the Hot / Warm window applies. The "What to do next" chips follow the stage.
    */
   function bindFollowup(form, { context = () => ({}), onWindow } = {}) {
     const box = qs('[data-followup]', form);
@@ -910,6 +926,17 @@
     const dateWrap = qs('[data-fu-date]', box);
     const rest = qs('[data-fu-rest]', box);
     const chips = qsa('input[name="fu_quick"]', box);
+    const stepBox = qs('[data-step-chips]', box);
+    let stepList = null;
+    // The chips for the stage. A chip tapped earlier that no longer fits (the stage moved on, or the
+    // demo is now done) is cleared; anything typed stays.
+    const syncSteps = (c) => {
+      const list = stepsFor(c.status, c.demoDone);
+      if (stepList && list.join('|') === stepList.join('|')) return;
+      if (stepList && ALL_STEPS.includes(note.value) && !list.includes(note.value)) note.value = '';
+      stepList = list;
+      stepBox.innerHTML = toHtml(stepChips(list));
+    };
     const QUICK = chips.map((r) => r.value).filter((v) => /^\d+$/.test(v));
     let timeChosen = false;
     time.addEventListener('change', () => { timeChosen = true; });
@@ -922,6 +949,7 @@
     };
     const update = () => {
       const c = context() || {};
+      syncSteps(c);
       const setup = c.status === 'converted';
       const optional = DONE.includes(c.status);
       legend.textContent = setup ? 'Setup date and time' : optional ? 'Next follow-up (optional)' : 'Next follow-up';
@@ -979,14 +1007,16 @@
         }
       })
     );
-    qsa('[data-step]', box).forEach((c) =>
-      c.addEventListener('click', () => {
-        const v = note.value.trim();
-        note.value = !v || NEXT_STEPS.includes(v) ? c.dataset.step : `${v}, ${c.dataset.step.toLowerCase()}`;
-        note.dispatchEvent(new Event('input', { bubbles: true }));
-        update();
-      })
-    );
+    // One tap fills the box; a second tap on the same chip empties it.
+    stepBox.addEventListener('click', (e) => {
+      const c = e.target.closest('[data-step]');
+      if (!c) return;
+      const v = note.value.trim();
+      const step = c.dataset.step;
+      note.value = v === step ? '' : !v || ALL_STEPS.includes(v) ? step : `${v}, ${step.toLowerCase()}`;
+      note.dispatchEvent(new Event('input', { bubbles: true }));
+      update();
+    });
     note.addEventListener('input', update);
     time.addEventListener('change', update);
     date.addEventListener('change', update);
@@ -1634,7 +1664,7 @@
       const form = qs('#move-form');
       bindStageExtras(form, l.quote_amount || null);
       const moveLead = () => ({ ...l, status: form.elements.status.value });
-      bindFollowup(form, { context: () => ({ status: form.elements.status.value, lead: moveLead() }) });
+      bindFollowup(form, { context: () => ({ status: form.elements.status.value, lead: moveLead(), demoDone: !!demoGiven(interactions) }) });
       const syncMove = () => {
         const st = form.elements.status.value;
         qs('[data-move-fu]', form).hidden = !st || !asksDate(st);
@@ -1687,7 +1717,7 @@
       if (wrap.firstChild) { wrap.innerHTML = ''; return; }
       // Past a Hot or Warm lead's window, the date can still be saved if what they said steps down.
       const temp = temperature(l);
-      const downs = temp === 'hot' ? [['interested', 'Interested'], ['maybe', 'Maybe later']] : temp === 'warm' ? [['maybe', 'Maybe later']] : [];
+      const downs = temp === 'hot' ? [['interested', 'Interested'], ['deciding', 'Still deciding'], ['maybe', 'Maybe later']] : temp === 'warm' ? [['maybe', 'Maybe later']] : [];
       wrap.innerHTML = toHtml(html`<form class="form" id="resched-form">
         ${followupBlock({ next_followup_type: l.next_followup_type, next_followup_note: l.next_followup_note, next_followup_time: l.next_followup_time || undefined })}
         ${downs.length ? html`<div class="fieldset step-down" data-step-down hidden>
@@ -1706,7 +1736,7 @@
       };
       const end = badgeEnds(l);
       bindFollowup(form, {
-        context: () => ({ status: l.status, lead: nowLead(), reschedule: true }),
+        context: () => ({ status: l.status, lead: nowLead(), reschedule: true, demoDone: !!demoGiven(interactions) }),
         // Shown while the date is past the window the lead has now.
         onWindow: () => { if (stepDown) stepDown.hidden = !(end && form.elements.next_followup_date.value > end); },
       });
@@ -1928,7 +1958,7 @@
 
     bindGeo(form);
     const after = editing ? null : bindSaid(form, { dateName: 'visit_date' });
-    if (!editing) bindFollowup(form, { context: () => ({ status: el.status.value, lead: after() }) });
+    if (!editing) bindFollowup(form, { context: () => ({ status: el.status.value, lead: after(), demoDone: el.demo.value === 'done' }) });
     bindStageExtras(form, l.quote_amount || null);
     // New lead: the person met gets the top name and number; other numbers stay folded away.
     const ROLES = MET_OPTIONS.map(([k]) => k);
@@ -1993,7 +2023,7 @@
       if (stageIssue) missing.push(stageIssue);
       if (!editing) {
         if (!d.comment) missing.push('what they said');
-        if (TEMP_STAGES.includes(d.status) && !d.said) missing.push('whether they are Ready to buy, Interested, Maybe later or Not interested');
+        if (TEMP_STAGES.includes(d.status) && !d.said) missing.push('whether they are Ready to buy, Interested, Still deciding, Maybe later or Not interested');
         const problem = followupProblem(d, d.status);
         if (problem) missing.push(problem);
       }
@@ -2088,6 +2118,8 @@
     const contact = who || nameFor(whoRole)
       ? { name: who || nameFor(whoRole), role: whoRole, phone: phoneFor(whoRole) }
       : primaryContact(l) && { name: primaryContact(l).name, role: null, phone: primaryContact(l).phone };
+    // Demo already given: not asked again.
+    const demo = demoGiven(interactions);
     const fu = DONE.includes(l.status) ? null : l.next_followup_date;
     const fuKind = nextKind(l.next_followup_type, l.status);
     const fuNote = l.next_followup_note && l.next_followup_note.toLowerCase() !== fuKind.toLowerCase() ? l.next_followup_note : '';
@@ -2105,6 +2137,7 @@
           : html`<strong>No visit or call yet</strong>`}</div>
         ${contact ? html`<div class="recap-who">${contact.name}${contact.role ? ` (${LABEL.met[contact.role].toLowerCase()})` : ''}${contact.phone ? html`, <a href="${telHref(contact.phone)}">${fmtPhone(contact.phone)}</a>` : ''}</div>` : ''}
         ${lastComment ? html`<p class="recap-said">${lastComment}</p>` : ''}
+        ${demo ? html`<div class="recap-demo">Demo given ${fmtShort(demo.date)}.</div>` : ''}
         ${fuLine}
         ${fu && fu <= today() ? html`<span class="due-links"><a href="#/leads/${l.id}">See the lead</a><a href="#/leads/${l.id}?reschedule=1">Not done yet? Change the date</a></span>` : ''}
       </section>`;
@@ -2128,7 +2161,7 @@
             <div class="field"><span class="label" data-met-label>${kind === 'call' ? 'Whom you called' : 'Person you met'}</span>${seg('met_with', MET_OPTIONS, metWith)}
               <span class="small muted met-who" data-met-who></span></div>
             ${field('What did they say?', html`<textarea class="input" name="comment" maxlength="2000" required></textarea>`, { required: true })}
-            <div class="field"><span class="label">Demo <span class="muted">(if you gave one)</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>
+            ${demo ? '' : html`<div class="field"><span class="label">Demo <span class="muted">(if you gave one)</span></span>${seg('demo', DEMO_OPTIONS, '')}</div>`}
             ${saidBlock(l.status === 'not_interested' ? 'no' : '')}
             <div data-now-only>
               ${stageSeg(STAGES, stageKey(l.status))}
@@ -2148,7 +2181,9 @@
     const form = qs('#log-form');
     bindGeo(form);
     const after = bindSaid(form);
-    bindFollowup(form, { context: () => ({ status: form.elements.status.value, lead: after() }) });
+    bindFollowup(form, {
+      context: () => ({ status: form.elements.status.value, lead: after(), demoDone: !!demo || (form.elements.demo && form.elements.demo.value === 'done') }),
+    });
     bindStageExtras(form, l.quote_amount || null);
     // Setup done and now Converted: the setup date is not a follow-up, so it is cleared.
     on('input[name="status"]', 'change', (e) => {
@@ -2209,7 +2244,7 @@
       if (!d.comment) return showError(form, new Error('Write what they said.'));
       if (d.date && d.date < addDays(today(), -EARLIEST_DAYS)) return showError(form, new Error('That date is more than 3 years ago. Check the year.'));
       if (!older && TEMP_STAGES.includes(d.status) && !d.said) {
-        return showError(form, new Error('Tap what they are: Ready to buy, Interested, Maybe later or Not interested.'));
+        return showError(form, new Error('Tap what they are: Ready to buy, Interested, Still deciding, Maybe later or Not interested.'));
       }
       const stageIssue = older ? null : stageProblem(d);
       if (stageIssue) return showError(form, new Error(`Please add ${stageIssue}.`));

@@ -1934,6 +1934,53 @@ test('what the customer said: Hot, Warm, Cold; follow-up windows; Setup date; Lo
   }
 });
 
+test('Still deciding: Warm for 21 days like Interested; a step down from Hot; in the export and import', async () => {
+  const f = await freshServer();
+  try {
+    const { boss, db } = f;
+    const t = U.today();
+    const in_ = (n) => U.addDays(t, n);
+    const visit = (extra) => ({ kind: 'visit', demo: 'not_done', comment: 'Comparing two vendors', status: 'interested', next_followup_date: in_(7), ...extra });
+    const add = (name, mobile, v) => boss.post('/leads', { business_name: name, owner_mobile: mobile, city: 'Pune', visit: visit(v) });
+
+    // Warm: the follow-up must fall within 21 days, as for Interested.
+    assert.match((await add('S', '9000000401', { interest: 'deciding', next_followup_date: in_(21) })).data.error, /A Warm lead needs a follow-up by/);
+    let r = await add('S', '9000000401', { interest: 'deciding' });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    const s = r.data.lead;
+    assert.deepEqual([s.interest, s.interest_date], ['deciding', t]);
+    assert.equal(U.temperature(s, t), 'warm');
+    assert.equal(U.badgeEnds(s, t), in_(20));
+    assert.equal(U.temperature({ ...s, interest_date: in_(-21) }, t), 'cold');
+    // The SQL agrees: Warm in the list, and Cold once 21 days have passed.
+    const names = async (qs) => (await boss.get(`/leads?${qs}`)).data.leads.map((l) => l.business_name);
+    assert.deepEqual(await names('temp=warm'), ['S']);
+    db.prepare('UPDATE leads SET interest_date = ? WHERE id = ?').run(in_(-21), s.id);
+    assert.deepEqual(await names('temp=cold'), ['S']);
+    db.prepare('UPDATE leads SET interest_date = ? WHERE id = ?').run(t, s.id);
+
+    // A visit can say it; the history keeps it.
+    r = await boss.post(`/leads/${s.id}/interactions`, { kind: 'call', comment: 'Still comparing', interest: 'deciding', status: 'quotation_sent', quote_amount: 40000, next_followup_date: in_(7) });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.equal(r.data.interactions[0].interest, 'deciding');
+
+    // Hot can step down to Still deciding when the date has to go past its week; Warm can't.
+    const hot = (await add('H', '9000000402', { interest: 'ready', next_followup_date: in_(1) })).data.lead;
+    r = await boss.post(`/leads/${hot.id}/followup`, { next_followup_date: in_(10), interest: 'deciding' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.match(r.data.interactions[0].comment, /\. Now Still deciding$/);
+    assert.equal(U.temperature(r.data.lead, t), 'warm');
+    assert.match((await boss.post(`/leads/${s.id}/followup`, { next_followup_date: in_(30), interest: 'deciding' })).data.error, /step a Hot or Warm lead down/);
+
+    // Import words; the export spells it out.
+    const I = require('../src/import-core');
+    assert.deepEqual(['Still deciding', 'evaluating', 'Undecided'].map(I.ratingOf), ['deciding', 'deciding', 'deciding']);
+    assert.match((await boss.get('/export/leads.csv')).data, /\n\d+,S,.*,Still deciding,/);
+  } finally {
+    f.close();
+  }
+});
+
 test('reports: Hot, Warm, Cold per person; Hot won within the week; follow-ups on time; setups', async () => {
   const f = await freshServer();
   try {

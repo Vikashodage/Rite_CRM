@@ -746,6 +746,7 @@ select.input {
 .recap-said { margin: 6px 0 0; white-space: pre-line; overflow-wrap: anywhere; }
 .recap-said::before { content: "\201C"; }
 .recap-said::after { content: "\201D"; }
+.recap-demo { margin-top: 4px; font-size: .9rem; color: var(--muted); }
 .recap-due { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--pick); font-size: .95rem; }
 .recap-due.is-late { color: var(--late-text); }
 .recap-due.is-today { color: var(--due); }

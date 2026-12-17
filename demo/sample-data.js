@@ -13,8 +13,9 @@
   ],
   // `visits` are oldest first. The last visit's status and next step become the lead's current ones.
   // `amount` is the quotation in rupees; `reason` is why a lead said no.
-  // `answer` is what the customer said: ready (Ready to buy, Hot for a week), interested (Warm for
-  // 21 days) or maybe (Maybe later, Cold). Leads without one show as Not rated.
+  // `answer` is what the customer said: ready (Ready to buy, Hot for a week), interested or deciding
+  // (Interested, Still deciding: Warm for 21 days) or maybe (Maybe later, Cold). Leads without one
+  // show as Not rated.
   // kind 'note' is a moved date (no visit or call), like the app writes when a setup is rescheduled.
   leads: [
     // ---- Ravi, Mumbai ----
@@ -141,7 +142,7 @@
       by: 'priya', name: 'Green Bean Cafe', type: 'Cafe', outlets: 5,
       area: 'Koregaon Park', sub_area: 'Lane 6', owner: ['Farhan Khan', '9833011113'],
       visits: [
-        { ago: -9, kind: 'visit', demo: 'done', met: 'owner', said: 'Quotation shared for 5 outlets. Comparing with one more vendor.', status: 'quotation_sent', amount: 210000, answer: 'interested',
+        { ago: -9, kind: 'visit', demo: 'done', met: 'owner', said: 'Quotation shared for 5 outlets. Comparing with one more vendor.', status: 'quotation_sent', amount: 210000, answer: 'deciding',
           next: { in: -1, type: 'call', note: 'Close the deal' } },
         { ago: -1, kind: 'call', met: 'owner', said: 'Down to us and one other vendor. Wants one month of free support to sign.', status: 'closing', answer: 'ready',
           next: { in: 3, type: 'visit', note: 'Close the deal' } },

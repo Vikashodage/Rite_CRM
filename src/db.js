@@ -338,7 +338,8 @@ const MIGRATIONS = [
   UPDATE leads SET status = 'interested' WHERE status = 'visited';
   `,
 
-  // v13: what the customer said on a visit or call ('ready', 'interested' or 'maybe'), which with
+  // v13: what the customer said on a visit or call ('ready', 'interested' or 'maybe'; later also
+  // 'deciding', which needs no migration), which with
   // its date makes the lead Hot, Warm or Cold (see U.temperature). Existing leads start unrated.
   // (The stages 'converted' and 'onboarded' keep their keys; they are now called Setup and Converted.)
   `
